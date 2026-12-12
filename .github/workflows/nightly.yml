@@ -66,12 +66,12 @@ jobs:
         run: |
           TAG="nightly-${{ github.run_id }}"
           cd dist-all
-          # create the release without assets (no-op if it already exists),
-          # then a single --clobber upload (the glob includes the tarball)
+          # create the release without assets (no-op if it already exists);
+          # the lft-* glob already includes the tarball — upload once with --clobber
           gh release create "$TAG" --title "$TAG" --prerelease \
             --notes "Automated nightly build. Binaries: x86_64/x86/arm32/arm64, glibc/musl." \
             --repo "$GITHUB_REPOSITORY" || true
-          gh release upload "$TAG" lft-nightly.tar.gz lft-* --clobber --repo "$GITHUB_REPOSITORY"
+          gh release upload "$TAG" lft-* --clobber --repo "$GITHUB_REPOSITORY"
       - name: Update rolling "latest" release
         env:
           GH_TOKEN: ${{ github.token }}
@@ -81,4 +81,4 @@ jobs:
             gh release create latest --title latest --prerelease \
               --notes "Rolling nightly build (always overwritten). Old dated nightlies are kept." \
               --repo "$GITHUB_REPOSITORY"
-          gh release upload latest lft-nightly.tar.gz lft-* --clobber --repo "$GITHUB_REPOSITORY"
+          gh release upload latest lft-* --clobber --repo "$GITHUB_REPOSITORY"

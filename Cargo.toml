@@ -23,6 +23,8 @@ base64 = "0.22"
 unicode-width = "0.2"
 serde = { version = "1", features = ["derive"] }
 toml = "0.8"
+rayon = "1"
+drm = "0.15.0"
 
 [profile.release]
 opt-level = 2

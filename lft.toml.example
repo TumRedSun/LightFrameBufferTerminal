@@ -21,6 +21,19 @@ gap = 4                         # gap between panes (in font cells)
 master_count = 1                # panes in the master column
 popup_size = 0.6                # popup width/height as fraction of screen
 
+# Pane borders: they show where a pane starts/ends and which pane is focused.
+border_width = 1                # pixels; 0 disables borders
+border_color = 0x39435c         # unfocused panes
+border_focused_color = 0x7aa2f7 # the focused pane
+
+# Workspaces per monitor (i3/sway style).
+workspaces = 9
+
+# Rendering: "auto" (default) = GPU compositing (EGL/GLES2, then GLX) with a
+# rayon-parallel CPU fallback; "on" = GPU only; "off" = CPU only.
+gpu = "auto"
+max_fps = 60                    # redraw rate cap
+
 autostart = [
   # "nm-applet",
   # "picom --experimental-backends",
@@ -32,7 +45,9 @@ autostart = [
 # pageup, pagedown, up, down, left, right, comma, dot, slash, minus, equal, ...
 #
 # Actions: spawn, kill, focus_left, focus_right, focus_up, focus_down,
-#          popup, toggle_transparency, quit
+#          popup, toggle_transparency, quit,
+#          focus_monitor, send_to_monitor, focus_workspace, send_to_workspace
+#          (command: next / prev / a 1-based number)
 
 [[bind]]
 key = "Ctrl+Alt+Return"
@@ -77,6 +92,12 @@ action = "focus_down"
 key = "Ctrl+Alt+O"
 action = "toggle_transparency"
 
+# defaults (already built in, shown here so you can rebind):
+# Alt+comma / Alt+dot         focus prev/next monitor
+# Alt+Shift+comma / Alt+Shift+dot   send focused pane to prev/next monitor
+# Alt+1..9                    focus workspace N on the current monitor
+# Alt+Shift+1..9              send focused pane to workspace N
+
 # --- window rules -----------------------------------------------------
 # `match` is a substring of the spawned command's basename.
 
@@ -85,6 +106,10 @@ match = "htop"
 opacity = 255
 floating = false
 monitor = 0
+
+[[rule]]
+match = "btop"
+monitor = 1
 
 [[rule]]
 match = "my-menu-picker"

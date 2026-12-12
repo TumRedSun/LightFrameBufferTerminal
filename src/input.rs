@@ -15,12 +15,21 @@ pub struct Mods {
 }
 
 impl Mods {
+    /// Proper bitmask: bit0 shift, bit1 alt, bit2 ctrl, bit3 meta (0 = none).
     pub fn mask(&self) -> u8 {
-        let mut m = 1u8;
-        if self.shift { m += 1; }
-        if self.alt { m += 2; }
-        if self.ctrl { m += 4; }
-        if self.meta { m += 8; }
+        let mut m = 0u8;
+        if self.shift {
+            m |= 1;
+        }
+        if self.alt {
+            m |= 2;
+        }
+        if self.ctrl {
+            m |= 4;
+        }
+        if self.meta {
+            m |= 8;
+        }
         m
     }
 }
@@ -80,7 +89,12 @@ impl Keyboard {
             return None;
         }
         let fd = devices[0].as_raw_fd();
-        Some(Keyboard { fd, devices, mods: Mods::default(), caps: false })
+        Some(Keyboard {
+            fd,
+            devices,
+            mods: Mods::default(),
+            caps: false,
+        })
     }
 
     /// Poll all keyboards, return key events.
@@ -102,9 +116,7 @@ impl Keyboard {
                                 self.mods.ctrl = value != 0;
                                 continue;
                             }
-                            c if c == Key::KEY_LEFTALT.code()
-                                || c == Key::KEY_RIGHTALT.code() =>
-                            {
+                            c if c == Key::KEY_LEFTALT.code() || c == Key::KEY_RIGHTALT.code() => {
                                 self.mods.alt = value != 0;
                                 continue;
                             }
@@ -128,7 +140,12 @@ impl Keyboard {
                             }
                             _ => {}
                         }
-                        out.push(RawKey { code, value, mods: self.mods, caps: self.caps });
+                        out.push(RawKey {
+                            code,
+                            value,
+                            mods: self.mods,
+                            caps: self.caps,
+                        });
                     }
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
@@ -152,7 +169,11 @@ pub fn to_pty_bytes(ev: &RawKey) -> Option<Vec<u8>> {
     }
 
     let info = key_char(ev.code)?;
-    let ch = if m.shift ^ ev.caps { info.shift } else { info.base };
+    let ch = if m.shift ^ ev.caps {
+        info.shift
+    } else {
+        info.base
+    };
 
     // Ctrl combos
     if m.ctrl {
@@ -252,7 +273,13 @@ fn key_char(code: u16) -> Option<KeyChar> {
         (k(Key::KEY_KP8), t('8', '8')),
         (k(Key::KEY_KP9), t('9', '9')),
     ];
-    table.iter().find(|(c, _)| *c == code).map(|(_, i)| KeyChar { base: i.base, shift: i.shift })
+    table
+        .iter()
+        .find(|(c, _)| *c == code)
+        .map(|(_, i)| KeyChar {
+            base: i.base,
+            shift: i.shift,
+        })
 }
 
 fn special_seq(ev: &RawKey) -> Option<Vec<u8>> {
@@ -334,47 +361,108 @@ pub fn keyname_to_code(name: &str) -> Option<u16> {
         let c = n.chars().next().unwrap();
         if c.is_ascii_digit() {
             let key = match c {
-                '1' => Key::KEY_1, '2' => Key::KEY_2, '3' => Key::KEY_3, '4' => Key::KEY_4,
-                '5' => Key::KEY_5, '6' => Key::KEY_6, '7' => Key::KEY_7, '8' => Key::KEY_8,
-                '9' => Key::KEY_9, _ => Key::KEY_0,
+                '1' => Key::KEY_1,
+                '2' => Key::KEY_2,
+                '3' => Key::KEY_3,
+                '4' => Key::KEY_4,
+                '5' => Key::KEY_5,
+                '6' => Key::KEY_6,
+                '7' => Key::KEY_7,
+                '8' => Key::KEY_8,
+                '9' => Key::KEY_9,
+                _ => Key::KEY_0,
             };
             return Some(k(key));
         }
         if c.is_ascii_alphabetic() {
             let key = match c {
-                'q' => Key::KEY_Q, 'w' => Key::KEY_W, 'e' => Key::KEY_E, 'r' => Key::KEY_R,
-                't' => Key::KEY_T, 'y' => Key::KEY_Y, 'u' => Key::KEY_U, 'i' => Key::KEY_I,
-                'o' => Key::KEY_O, 'p' => Key::KEY_P, 'a' => Key::KEY_A, 's' => Key::KEY_S,
-                'd' => Key::KEY_D, 'f' => Key::KEY_F, 'g' => Key::KEY_G, 'h' => Key::KEY_H,
-                'j' => Key::KEY_J, 'k' => Key::KEY_K, 'l' => Key::KEY_L, 'z' => Key::KEY_Z,
-                'x' => Key::KEY_X, 'c' => Key::KEY_C, 'v' => Key::KEY_V, 'b' => Key::KEY_B,
-                'n' => Key::KEY_N, 'm' => Key::KEY_M, _ => return None,
+                'q' => Key::KEY_Q,
+                'w' => Key::KEY_W,
+                'e' => Key::KEY_E,
+                'r' => Key::KEY_R,
+                't' => Key::KEY_T,
+                'y' => Key::KEY_Y,
+                'u' => Key::KEY_U,
+                'i' => Key::KEY_I,
+                'o' => Key::KEY_O,
+                'p' => Key::KEY_P,
+                'a' => Key::KEY_A,
+                's' => Key::KEY_S,
+                'd' => Key::KEY_D,
+                'f' => Key::KEY_F,
+                'g' => Key::KEY_G,
+                'h' => Key::KEY_H,
+                'j' => Key::KEY_J,
+                'k' => Key::KEY_K,
+                'l' => Key::KEY_L,
+                'z' => Key::KEY_Z,
+                'x' => Key::KEY_X,
+                'c' => Key::KEY_C,
+                'v' => Key::KEY_V,
+                'b' => Key::KEY_B,
+                'n' => Key::KEY_N,
+                'm' => Key::KEY_M,
+                _ => return None,
             };
             return Some(k(key));
         }
     }
     let map: &[(&str, Key)] = &[
-        ("return", Key::KEY_ENTER), ("enter", Key::KEY_ENTER),
-        ("esc", Key::KEY_ESC), ("escape", Key::KEY_ESC),
-        ("tab", Key::KEY_TAB), ("space", Key::KEY_SPACE), ("backspace", Key::KEY_BACKSPACE),
-        ("delete", Key::KEY_DELETE), ("del", Key::KEY_DELETE),
-        ("insert", Key::KEY_INSERT), ("ins", Key::KEY_INSERT),
-        ("home", Key::KEY_HOME), ("end", Key::KEY_END),
-        ("pageup", Key::KEY_PAGEUP), ("pgup", Key::KEY_PAGEUP),
-        ("pagedown", Key::KEY_PAGEDOWN), ("pgdn", Key::KEY_PAGEDOWN),
-        ("up", Key::KEY_UP), ("down", Key::KEY_DOWN), ("left", Key::KEY_LEFT), ("right", Key::KEY_RIGHT),
-        ("f1", Key::KEY_F1), ("f2", Key::KEY_F2), ("f3", Key::KEY_F3), ("f4", Key::KEY_F4),
-        ("f5", Key::KEY_F5), ("f6", Key::KEY_F6), ("f7", Key::KEY_F7), ("f8", Key::KEY_F8),
-        ("f9", Key::KEY_F9), ("f10", Key::KEY_F10), ("f11", Key::KEY_F11), ("f12", Key::KEY_F12),
-        ("minus", Key::KEY_MINUS), ("equal", Key::KEY_EQUAL), ("grave", Key::KEY_GRAVE),
-        ("bracketleft", Key::KEY_LEFTBRACE), ("bracketright", Key::KEY_RIGHTBRACE),
-        ("backslash", Key::KEY_BACKSLASH), ("semicolon", Key::KEY_SEMICOLON),
-        ("apostrophe", Key::KEY_APOSTROPHE), ("comma", Key::KEY_COMMA), ("dot", Key::KEY_DOT),
-        ("period", Key::KEY_DOT), ("slash", Key::KEY_SLASH),
-        ("kpenter", Key::KEY_KPENTER), ("kpplus", Key::KEY_KPPLUS), ("kpminus", Key::KEY_KPMINUS),
-        ("kpasterisk", Key::KEY_KPASTERISK), ("kpslash", Key::KEY_KPSLASH), ("kpdot", Key::KEY_KPDOT),
+        ("return", Key::KEY_ENTER),
+        ("enter", Key::KEY_ENTER),
+        ("esc", Key::KEY_ESC),
+        ("escape", Key::KEY_ESC),
+        ("tab", Key::KEY_TAB),
+        ("space", Key::KEY_SPACE),
+        ("backspace", Key::KEY_BACKSPACE),
+        ("delete", Key::KEY_DELETE),
+        ("del", Key::KEY_DELETE),
+        ("insert", Key::KEY_INSERT),
+        ("ins", Key::KEY_INSERT),
+        ("home", Key::KEY_HOME),
+        ("end", Key::KEY_END),
+        ("pageup", Key::KEY_PAGEUP),
+        ("pgup", Key::KEY_PAGEUP),
+        ("pagedown", Key::KEY_PAGEDOWN),
+        ("pgdn", Key::KEY_PAGEDOWN),
+        ("up", Key::KEY_UP),
+        ("down", Key::KEY_DOWN),
+        ("left", Key::KEY_LEFT),
+        ("right", Key::KEY_RIGHT),
+        ("f1", Key::KEY_F1),
+        ("f2", Key::KEY_F2),
+        ("f3", Key::KEY_F3),
+        ("f4", Key::KEY_F4),
+        ("f5", Key::KEY_F5),
+        ("f6", Key::KEY_F6),
+        ("f7", Key::KEY_F7),
+        ("f8", Key::KEY_F8),
+        ("f9", Key::KEY_F9),
+        ("f10", Key::KEY_F10),
+        ("f11", Key::KEY_F11),
+        ("f12", Key::KEY_F12),
+        ("minus", Key::KEY_MINUS),
+        ("equal", Key::KEY_EQUAL),
+        ("grave", Key::KEY_GRAVE),
+        ("bracketleft", Key::KEY_LEFTBRACE),
+        ("bracketright", Key::KEY_RIGHTBRACE),
+        ("backslash", Key::KEY_BACKSLASH),
+        ("semicolon", Key::KEY_SEMICOLON),
+        ("apostrophe", Key::KEY_APOSTROPHE),
+        ("comma", Key::KEY_COMMA),
+        ("dot", Key::KEY_DOT),
+        ("period", Key::KEY_DOT),
+        ("slash", Key::KEY_SLASH),
+        ("kpenter", Key::KEY_KPENTER),
+        ("kpplus", Key::KEY_KPPLUS),
+        ("kpminus", Key::KEY_KPMINUS),
+        ("kpasterisk", Key::KEY_KPASTERISK),
+        ("kpslash", Key::KEY_KPSLASH),
+        ("kpdot", Key::KEY_KPDOT),
     ];
-    map.iter().find(|(name, _)| *name == n).map(|(_, kk)| kk.code())
+    map.iter()
+        .find(|(name, _)| *name == n)
+        .map(|(_, kk)| kk.code())
 }
 
 /// Parsed bind: modifier mask + keycode.
@@ -405,10 +493,18 @@ pub fn parse_bind(key: &str) -> Option<ParsedBind> {
     }
     let code = keyname_to_code(&last?)?;
     let mut mods = 0u8;
-    if shift { mods += 1; }
-    if alt { mods += 2; }
-    if ctrl { mods += 4; }
-    if meta { mods += 8; }
+    if shift {
+        mods |= 1;
+    }
+    if alt {
+        mods |= 2;
+    }
+    if ctrl {
+        mods |= 4;
+    }
+    if meta {
+        mods |= 8;
+    }
     Some(ParsedBind { mods, code })
 }
 

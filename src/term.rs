@@ -10,16 +10,30 @@ pub const ATTR_REVERSE: u8 = 8;
 
 #[derive(Clone)]
 pub struct Cell {
-    pub text: String, // grapheme cluster (first char is the base glyph)
-    pub width: u8,    // 0 = tail of a wide char, 1 or 2
+    /// Grapheme cluster (first char is the base glyph).  Arc<str> makes
+    /// scrolling and blank cells allocation-free (clone = refcount bump).
+    pub text: std::sync::Arc<str>,
+    pub width: u8, // 0 = tail of a wide char, 1 or 2
     pub fg: u32,
     pub bg: u32,
     pub attrs: u8,
 }
 
+static BLANK_TEXT: std::sync::OnceLock<std::sync::Arc<str>> = std::sync::OnceLock::new();
+
+fn blank_text() -> std::sync::Arc<str> {
+    BLANK_TEXT.get_or_init(|| std::sync::Arc::from(" ")).clone()
+}
+
 impl Cell {
     pub fn blank(fg: u32, bg: u32) -> Cell {
-        Cell { text: " ".into(), width: 1, fg, bg, attrs: 0 }
+        Cell {
+            text: blank_text(),
+            width: 1,
+            fg,
+            bg,
+            attrs: 0,
+        }
     }
 }
 
@@ -35,7 +49,10 @@ pub struct ImagePlace {
 pub struct Term {
     pub cols: usize,
     pub rows: usize,
+    /// Ring buffer of cells; logical row y maps to physical row
+    /// (y + row_off) % rows — scrolling is O(changed rows), not O(grid).
     pub cells: Vec<Cell>,
+    row_off: usize,
     pub cur_x: usize,
     pub cur_y: usize,
     pub fg: u32,
@@ -53,11 +70,31 @@ pub struct Term {
     pending_w: u8,
     // kitty graphics state
     pub images: Vec<ImagePlace>,
-    kitty_active: bool,
-    kitty_msg: String,
     kitty_partial: Option<Vec<u8>>,
     pub next_img_id: u32,
     pub title: String,
+    // alternate screen buffer (DECSET 1049/1047/47): cells + row offset
+    alt_saved: Option<(Vec<Cell>, usize)>,
+    alt_saved_cur: (usize, usize),
+    // kitty APC scanner state (vte does not dispatch APC through hook)
+    kitty_scan: Scan,
+    kitty_buf: Vec<u8>,
+    /// Arc'd grapheme strings per char: avoids a heap allocation per printed
+    /// character (the common case is a single-char grapheme).
+    text_cache: std::collections::HashMap<char, std::sync::Arc<str>>,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Scan {
+    None,
+    /// saw ESC, awaiting next byte
+    Esc,
+    /// saw ESC _ (not yet G)
+    EscUs,
+    /// collecting ESC _ G ... data
+    Collect,
+    /// saw ESC inside Collect (awaiting \\ terminator)
+    CollectEsc,
 }
 
 fn base_attr_cell(fg: u32, bg: u32) -> Cell {
@@ -86,11 +123,15 @@ impl Term {
             pending: String::new(),
             pending_w: 0,
             images: Vec::new(),
-            kitty_active: false,
-            kitty_msg: String::new(),
             kitty_partial: None,
             next_img_id: 1,
             title: String::new(),
+            row_off: 0,
+            alt_saved: None,
+            alt_saved_cur: (0, 0),
+            kitty_scan: Scan::None,
+            kitty_buf: Vec::new(),
+            text_cache: std::collections::HashMap::new(),
         }
     }
 
@@ -98,27 +139,55 @@ impl Term {
         if cols == self.cols && rows == self.rows {
             return;
         }
+        let (old_cols, old_rows) = (self.cols, self.rows);
+        let old_off = self.row_off;
+        let old = std::mem::take(&mut self.cells);
+        self.cols = cols;
+        self.rows = rows;
+        self.row_off = 0;
         let mut new_cells = vec![base_attr_cell(fg, bg); cols * rows];
-        for y in 0..self.rows.min(rows) {
-            for x in 0..self.cols.min(cols) {
-                new_cells[y * cols + x] = self.cells[y * self.cols + x].clone();
+        for y in 0..old_rows.min(rows) {
+            for x in 0..old_cols.min(cols) {
+                let src = ((y + old_off) % old_rows.max(1)) * old_cols + x;
+                new_cells[y * cols + x] = old[src].clone();
             }
         }
         self.cells = new_cells;
-        self.cols = cols;
-        self.rows = rows;
+        // keep the alt buffer dimensionally consistent
+        if let Some((alt, alt_off)) = &mut self.alt_saved {
+            let old_alt = std::mem::take(alt);
+            let mut a = vec![base_attr_cell(fg, bg); cols * rows];
+            for y in 0..old_rows.min(rows) {
+                for x in 0..old_cols.min(cols) {
+                    let src = ((y + *alt_off) % old_rows.max(1)) * old_cols + x;
+                    a[y * cols + x] = old_alt[src].clone();
+                }
+            }
+            *alt = a;
+            *alt_off = 0;
+            self.alt_saved_cur = (
+                self.alt_saved_cur.0.min(cols.saturating_sub(1)),
+                self.alt_saved_cur.1.min(rows.saturating_sub(1)),
+            );
+        }
         self.cur_x = self.cur_x.min(cols.saturating_sub(1));
         self.cur_y = self.cur_y.min(rows.saturating_sub(1));
-        self.images.retain(|p| p.col + p.cols <= cols && p.row + p.rows <= rows);
+        self.images
+            .retain(|p| p.col + p.cols <= cols && p.row + p.rows <= rows);
         self.dirty = true;
     }
 
+    fn cell_index(&self, x: usize, y: usize) -> usize {
+        ((y + self.row_off) % self.rows.max(1)) * self.cols + x
+    }
+
     pub fn cell(&self, x: usize, y: usize) -> &Cell {
-        &self.cells[y * self.cols + x]
+        &self.cells[self.cell_index(x, y)]
     }
 
     fn put_cell(&mut self, x: usize, y: usize, c: Cell) {
-        self.cells[y * self.cols + x] = c;
+        let i = self.cell_index(x, y);
+        self.cells[i] = c;
     }
 
     fn blank_at(&mut self, x: usize, y: usize) {
@@ -133,10 +202,16 @@ impl Term {
     }
 
     fn scroll_up(&mut self, n: usize) {
-        let (cols, fg, bg) = (self.cols, self.fg, self.bg);
-        for _ in 0..n {
-            self.cells.drain(0..cols);
-            self.cells.extend(vec![base_attr_cell(fg, bg); cols]);
+        let (cols, rows, fg, bg) = (self.cols, self.rows, self.fg, self.bg);
+        let n = n.min(rows);
+        if n > 0 {
+            // ring buffer: scrolling just advances the row offset
+            self.row_off = (self.row_off + n) % rows.max(1);
+            for y in rows - n..rows {
+                for x in 0..cols {
+                    self.blank_at(x, y);
+                }
+            }
         }
         let mut dropped = Vec::new();
         self.images.retain(|p| {
@@ -181,7 +256,30 @@ impl Term {
             self.newline();
         }
         let (fg, bg, attrs) = (self.fg, self.bg, self.attrs);
-        let mut cell = Cell { text, width: w, fg, bg, attrs };
+        let text: std::sync::Arc<str> = {
+            let mut chars = text.chars();
+            let first = chars.next();
+            match (first, chars.next()) {
+                (Some(c), None) => {
+                    // single-char grapheme: cached Arc, no allocation
+                    if let Some(a) = self.text_cache.get(&c) {
+                        a.clone()
+                    } else {
+                        let a: std::sync::Arc<str> = std::sync::Arc::from(text.as_str());
+                        self.text_cache.insert(c, a.clone());
+                        a
+                    }
+                }
+                _ => std::sync::Arc::from(text.as_str()),
+            }
+        };
+        let mut cell = Cell {
+            text,
+            width: w,
+            fg,
+            bg,
+            attrs,
+        };
         if attrs & ATTR_REVERSE != 0 {
             std::mem::swap(&mut cell.fg, &mut cell.bg);
         }
@@ -199,8 +297,77 @@ impl Term {
     }
 
     pub fn feed(&mut self, parser: &mut Parser, bytes: &[u8]) {
-        for &b in bytes {
-            parser.advance(self, b);
+        self.flush_pending();
+        let mut i = 0;
+        while i < bytes.len() {
+            let b = bytes[i];
+            match self.kitty_scan {
+                Scan::Collect => {
+                    if b == 0x1b {
+                        self.kitty_scan = Scan::CollectEsc;
+                    } else {
+                        if self.kitty_buf.len() < 64 * 1024 * 1024 {
+                            self.kitty_buf.push(b);
+                        }
+                    }
+                    i += 1;
+                }
+                Scan::CollectEsc => {
+                    // end of APC (ESC \) or aborted (ESC <other>)
+                    let msg = std::mem::take(&mut self.kitty_buf);
+                    self.kitty_scan = Scan::None;
+                    if b == b'\\' {
+                        let msg = String::from_utf8_lossy(&msg).into_owned();
+                        self.kitty_dispatch(&msg);
+                        i += 1;
+                    } else {
+                        // aborted: hand the buffered text and this ESC to vte
+                        for &c in &msg {
+                            parser.advance(self, c);
+                        }
+                        parser.advance(self, 0x1b);
+                        // b handled next iteration as normal input
+                    }
+                }
+                Scan::Esc => {
+                    if b == b'_' {
+                        self.kitty_scan = Scan::EscUs;
+                    } else {
+                        parser.advance(self, 0x1b);
+                        if b == 0x1b {
+                            self.kitty_scan = Scan::Esc; // stay awaiting the next byte
+                        } else {
+                            parser.advance(self, b);
+                            self.kitty_scan = Scan::None;
+                        }
+                    }
+                    i += 1;
+                }
+                Scan::EscUs => {
+                    if b == b'G' {
+                        self.kitty_buf.clear();
+                        self.kitty_scan = Scan::Collect;
+                    } else {
+                        parser.advance(self, 0x1b);
+                        parser.advance(self, b'_');
+                        if b == 0x1b {
+                            self.kitty_scan = Scan::Esc;
+                        } else {
+                            parser.advance(self, b);
+                            self.kitty_scan = Scan::None;
+                        }
+                    }
+                    i += 1;
+                }
+                Scan::None => {
+                    if b == 0x1b {
+                        self.kitty_scan = Scan::Esc;
+                    } else {
+                        parser.advance(self, b);
+                    }
+                    i += 1;
+                }
+            }
         }
         self.flush_pending();
     }
@@ -239,27 +406,13 @@ impl vte::Perform for Term {
         }
     }
 
-    fn hook(&mut self, _params: &Params, _intermediates: &[u8], _ignore: bool, action: char) {
+    fn hook(&mut self, _params: &Params, _intermediates: &[u8], _ignore: bool, _action: char) {
         self.flush_pending();
-        if action == 'G' {
-            self.kitty_active = true;
-            self.kitty_msg.clear();
-        }
     }
 
-    fn put(&mut self, byte: u8) {
-        if self.kitty_active {
-            self.kitty_msg.push(byte as char);
-        }
-    }
+    fn put(&mut self, _byte: u8) {}
 
-    fn unhook(&mut self) {
-        if self.kitty_active {
-            self.kitty_active = false;
-            let msg = std::mem::take(&mut self.kitty_msg);
-            self.kitty_dispatch(&msg);
-        }
-    }
+    fn unhook(&mut self) {}
 
     fn osc_dispatch(&mut self, params: &[&[u8]], _bell: bool) {
         if params.len() >= 2 && params[0] == b"0" || params.len() >= 2 && params[0] == b"2" {
@@ -271,7 +424,11 @@ impl vte::Perform for Term {
         self.flush_pending();
         let p: Vec<u16> = params.iter().flat_map(|s| s.iter()).copied().collect();
         let pr = |i: usize, d: u16| -> u16 {
-            if i < p.len() && p[i] != 0 { p[i] } else { d }
+            if i < p.len() && p[i] != 0 {
+                p[i]
+            } else {
+                d
+            }
         };
         match action {
             'm' => self.sgr(&p),
@@ -282,9 +439,7 @@ impl vte::Perform for Term {
                 self.cur_x = col.min(self.cols - 1);
             }
             'A' => self.cur_y = self.cur_y.saturating_sub(pr(0, 1).max(1) as usize),
-            'B' => {
-                self.cur_y = (self.cur_y + pr(0, 1).max(1) as usize).min(self.rows - 1)
-            }
+            'B' => self.cur_y = (self.cur_y + pr(0, 1).max(1) as usize).min(self.rows - 1),
             'C' => self.cur_x = (self.cur_x + pr(0, 1).max(1) as usize).min(self.cols - 1),
             'D' => self.cur_x = self.cur_x.saturating_sub(pr(0, 1).max(1) as usize),
             'E' => self.cur_x = 0,
@@ -340,8 +495,8 @@ impl vte::Perform for Term {
                 for _ in 0..n.min(self.rows - y) {
                     for yy in (y..self.rows - 1).rev() {
                         for x in 0..cols {
-                            let c = self.cells[yy * cols + x].clone();
-                            self.cells[(yy + 1) * cols + x] = c;
+                            let c = self.cell(x, yy).clone();
+                            self.put_cell(x, yy + 1, c);
                         }
                     }
                     for x in 0..cols {
@@ -357,8 +512,8 @@ impl vte::Perform for Term {
                 for _ in 0..n.min(self.rows - y) {
                     for yy in y..self.rows - 1 {
                         for x in 0..cols {
-                            let c = self.cells[(yy + 1) * cols + x].clone();
-                            self.cells[yy * cols + x] = c;
+                            let c = self.cell(x, yy + 1).clone();
+                            self.put_cell(x, yy, c);
                         }
                     }
                     for x in 0..cols {
@@ -373,10 +528,16 @@ impl vte::Perform for Term {
                         match (*v, action) {
                             (25, 'h') => self.cursor_visible = true,
                             (25, 'l') => self.cursor_visible = false,
-                            (1049, 'h') if private => {
-                                // alt screen: save cursor, clear
-                                self.saved_x = self.cur_x;
-                                self.saved_y = self.cur_y;
+                            (1049 | 1047 | 47, 'h') if private => {
+                                // alt screen: save main buffer + cursor, then clear
+                                if self.alt_saved.is_none() {
+                                    self.alt_saved = Some((self.cells.clone(), self.row_off));
+                                    self.alt_saved_cur = (self.cur_x, self.cur_y);
+                                }
+                                if *v == 1049 {
+                                    self.saved_x = self.cur_x;
+                                    self.saved_y = self.cur_y;
+                                }
                                 let (fg, bg) = (self.fg, self.bg);
                                 for y in 0..self.rows {
                                     for x in 0..self.cols {
@@ -384,9 +545,19 @@ impl vte::Perform for Term {
                                     }
                                 }
                             }
-                            (1049, 'l') if private => {
-                                self.cur_x = self.saved_x;
-                                self.cur_y = self.saved_y;
+                            (1049 | 1047 | 47, 'l') if private => {
+                                // restore main buffer + cursor
+                                if let Some((cells, off)) = self.alt_saved.take() {
+                                    self.cells = cells;
+                                    self.row_off = off;
+                                }
+                                if *v == 1049 {
+                                    self.cur_x = self.saved_x;
+                                    self.cur_y = self.saved_y;
+                                } else {
+                                    self.cur_x = self.alt_saved_cur.0;
+                                    self.cur_y = self.alt_saved_cur.1;
+                                }
                             }
                             _ => {}
                         }
@@ -415,7 +586,7 @@ impl vte::Perform for Term {
     fn esc_dispatch(&mut self, _intermediates: &[u8], _ignore: bool, byte: u8) {
         self.flush_pending();
         match byte {
-            b'D' => self.newline(),                    // IND
+            b'D' => self.newline(), // IND
             b'M' => {
                 // RI: reverse newline
                 if self.cur_y == 0 {
@@ -560,7 +731,9 @@ impl Term {
                     .decode(data_b64.trim_end_matches(['\n', '\r']))
                     .unwrap_or_default();
                 let chunk: Vec<u8> = if m_flag == 1 {
-                    self.kitty_partial.get_or_insert_with(Vec::new).extend(decoded);
+                    self.kitty_partial
+                        .get_or_insert_with(Vec::new)
+                        .extend(decoded);
                     Vec::new() // more chunks coming; data stays in kitty_partial
                 } else {
                     match self.kitty_partial.take() {
@@ -589,8 +762,12 @@ impl Term {
                     if iw == 0 {
                         return;
                     }
-                    let cw = crate::CELL_W.load(std::sync::atomic::Ordering::Relaxed).max(1) as usize;
-                    let ch = crate::CELL_H.load(std::sync::atomic::Ordering::Relaxed).max(1) as usize;
+                    let cw = crate::CELL_W
+                        .load(std::sync::atomic::Ordering::Relaxed)
+                        .max(1) as usize;
+                    let ch = crate::CELL_H
+                        .load(std::sync::atomic::Ordering::Relaxed)
+                        .max(1) as usize;
                     let cols = if place_cols > 0 {
                         place_cols
                     } else {
@@ -602,7 +779,13 @@ impl Term {
                         ((ih as f32 + ch as f32 - 1.0) / ch as f32).ceil() as usize
                     };
                     let (col, row) = (self.cur_x, self.cur_y);
-                    self.images.push(ImagePlace { id: img_id, col, row, cols, rows });
+                    self.images.push(ImagePlace {
+                        id: img_id,
+                        col,
+                        row,
+                        cols,
+                        rows,
+                    });
                     // advance cursor
                     self.cur_y = (self.cur_y + rows).min(self.rows - 1);
                     self.dirty = true;
@@ -643,7 +826,11 @@ fn base_color(idx: u16, bright: bool) -> u32 {
         0x767676, 0xf14c4c, 0x23d18b, 0xf5f543, 0x3b8eea, 0xd670d6, 0x29b8db, 0xffffff,
     ];
     let t = idx as usize & 7;
-    if bright { BRIGHT[t] } else { NORMAL[t] }
+    if bright {
+        BRIGHT[t]
+    } else {
+        NORMAL[t]
+    }
 }
 
 fn palette256(idx: u16) -> u32 {
@@ -660,11 +847,78 @@ fn palette256(idx: u16) -> u32 {
         let g = (i / 6) % 6;
         let b = i % 6;
         let lev = |v: u16| -> u32 {
-            if v == 0 { 0 } else { (v as u32 - 1) * 40 + 95 }
+            if v == 0 {
+                0
+            } else {
+                (v as u32 - 1) * 40 + 95
+            }
         };
         (lev(r) << 16) | (lev(g) << 8) | lev(b)
     } else {
         let g = ((idx - 232) as u32) * 10 + 8;
         (g << 16) | (g << 8) | g
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn kitty_image_transfer_and_place() {
+        use base64::Engine;
+        // 2x2 red PNG
+        let mut png = Vec::new();
+        let img = image::RgbaImage::from_pixel(2, 2, image::Rgba([255, 0, 0, 255]));
+        image::ImageEncoder::write_image(
+            image::codecs::png::PngEncoder::new(&mut png),
+            img.as_raw(),
+            2,
+            2,
+            image::ExtendedColorType::Rgba8,
+        )
+        .unwrap();
+        let b64 = base64::engine::general_purpose::STANDARD.encode(&png);
+        let seq = format!(
+            "\x1b_Ga=T,f=100,i=5,m=0;{}\x1b\\\x1b_Ga=p,i=5,c=2,r=1\x1b\\",
+            b64
+        );
+        let mut t = Term::new(40, 10, 0xFFFFFF, 0x000000);
+        let mut p = Parser::new();
+        t.feed(&mut p, seq.as_bytes());
+        assert_eq!(
+            t.images.len(),
+            1,
+            "kitty image must be placed, seq len {}",
+            seq.len()
+        );
+        assert_eq!(t.images[0].id, 5);
+        assert_eq!(t.images[0].cols, 2);
+        assert_eq!(t.images[0].rows, 1);
+    }
+
+    #[test]
+    fn altscreen_1049_save_restore() {
+        let mut t = Term::new(20, 5, 0xFFFFFF, 0x000000);
+        let mut p = Parser::new();
+        t.feed(&mut p, b"MAIN-CONTENT\r\n");
+        // enter altscreen
+        t.feed(&mut p, b"\x1b[?1049h");
+        assert!(t.alt_saved.is_some(), "alt buffer must be saved on 1049h");
+        // cells cleared?
+        let c = t.cell(0, 0);
+        assert_eq!(&*c.text, " ", "screen must be cleared after 1049h");
+        // draw in alt screen
+        t.feed(&mut p, b"ALT-STUFF\r\n");
+        t.feed(&mut p, b"\x1b[?1049l");
+        assert!(
+            t.alt_saved.is_none(),
+            "alt buffer must be restored on 1049l"
+        );
+        let c = t.cell(0, 0);
+        assert_eq!(
+            &*c.text, "M",
+            "main buffer must be restored, got {:?}",
+            c.text
+        );
     }
 }

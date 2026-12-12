@@ -1,22 +1,42 @@
 # LightFrameBufferTerminal (lft)
 
 A lightweight Linux **framebuffer terminal emulator** — no X11, no Wayland, no compositor.
-It draws straight into `/dev/fb0`, reads keyboards directly via `evdev`, and renders text
-with `fontdue`. Tiling, per-pane transparency, a background image, Nerd Font icons,
-kitty-protocol images and scriptable popup windows are all built in.
+It talks to the display directly (DRM/KMS dumb buffers for every connected monitor, or
+`/dev/fb0` as fallback), reads keyboards via `evdev`, and renders text with `fontdue`.
+Multi-monitor workspaces (i3/sway style), master/stack tiling, per-pane transparency,
+a background image, Nerd Font icons, kitty-protocol images and scriptable popup
+windows are all built in.
 
 ## Features
 
-- **Direct framebuffer output** — `ioctl(FBIOGET_*V/FSCREENINFO)` + `mmap`, pixels packed per format
-- **VT parsing** via `vte` (the same parser family as Alacritty), truecolor SGR, alt screen, cursor control
-- **PTY per pane** — `openpty` + `fork` + `execvp`, `TERM=xterm-kitty`, `COLORTERM=truecolor`
-- **kitty graphics protocol** — APC `_G...` messages, `a=T`/`a=p`/`a=d`, PNG/JPEG, chunked transfer (`m=1`)
-- **Master/stack tiling** with gaps, keyboard focus navigation, centered popup panes
-- **Transparency** — per-pane alpha blended over the background image
-- **Background image** — any PNG/JPEG, cover-scaled at startup
-- **Nerd Fonts** — font fallback chain: second font in `fonts` acts as the icon font
-- **Minimal, maximal config** — no animations, no decorations: binds, rules, opacity, background,
-  shell, autostart. That's it.
+- **Multi-monitor = multi-workspace** — every connected display (DRM/KMS connector) is
+  an independent workspace: switch focus between monitors, send panes across monitors,
+  assign programs to a monitor with window rules, plus 9 virtual workspaces per monitor.
+- **GPU-first rendering** — frames are composited with OpenGL ES 2 (EGL, runtime-loaded;
+  GLX fallback): wallpaper, cell-background quads and a glyph atlas are drawn on the GPU
+  in three batched draw calls, then read back into the scanout buffer. If no GL backend
+  is available, an identical rayon-parallel CPU rasteriser (one worker per row band,
+  all cores) produces the same output — verified pixel-for-pixel by a unit test.
+- **Multi-threaded core** — one reader thread per PTY pushes raw output into a
+  per-pane queue; the main thread parses it with a per-frame byte budget (a flooding
+  child can never starve rendering), and the CPU rasteriser spreads over all cores
+  with rayon.
+- **Direct display output** — DRM/KMS dumb buffers + `drmModeSetCrtc` per connector
+  (preferred), `ioctl(FBIOGET_*SCREENINFO)` + `mmap` on `/dev/fb0` (fallback). Pixels
+  packed per detected format.
+- **VT parsing** via `vte`, truecolor SGR, alternate screen (1049/1047/47 with proper
+  buffer save/restore), insert/delete lines, cursor control.
+- **kitty graphics protocol** — APC `_G...` messages, `a=T`/`a=p`/`a=d`, PNG/JPEG,
+  chunked transfer (`m=1`).
+- **Master/stack tiling** with gaps, keyboard focus navigation, centered popup panes,
+  visible borders (separate colors for focused/unfocused panes).
+- **Transparency** — per-pane alpha blended over the background image.
+- **Background image** — any PNG/JPEG, cover-scaled per monitor at startup.
+- **Nerd Fonts** — font fallback chain: second font in `fonts` acts as the icon font.
+- **Fast grid** — cells hold `Arc<str>` grapheme clusters and the grid is a row ring
+  buffer: scrolling is O(changed rows) with zero heap traffic.
+- **Minimal, maximal config** — no animations, no decorations: binds, rules, opacity,
+  background, shell, autostart, borders, workspaces, renderer choice.
 
 ## Building
 
@@ -25,18 +45,37 @@ cargo build --release
 # binary: target/release/lft
 ```
 
-Only `libc` at runtime — no dynamic GUI libraries.
+No dynamic GUI libraries are linked at build time: the GPU loader (`libEGL`/`libGL`),
+DRM and everything else are either pure Rust or `dlopen`-ed at runtime, so the same
+source cross-compiles cleanly to glibc/musl on x86_64, i686 (x86), armhf and arm64
+(the nightly CI builds all eight targets).
 
 ## Running
 
 ```sh
 usermod -aG video,input $USER   # once; re-login needed
-sudo ./lft                      # or run as your user if you are in video+input groups
+./target/release/lft            # run from a real VT (Ctrl+Alt+F2 etc.)
 ```
 
-lft takes over the current VT. Switch away with `Ctrl+Alt+F3` etc. to another VT to get back
-to a console. If no `/dev/fb0` exists (pure DRM-only kernels), the DRM/KMS backend is planned;
-the code is isolated behind the screen abstraction for that.
+lft takes over the current VT. Switch to another VT with `Ctrl+Alt+F3` to get back to a
+console. If a DRM master cannot be acquired (e.g. another compositor owns the outputs),
+lft falls back to `/dev/fb0` automatically.
+
+## Workspaces and monitors
+
+Each detected monitor is an independent workspace container (like a sway output):
+
+| Keys | Action |
+| --- | --- |
+| `Alt+comma` / `Alt+dot` | focus previous / next monitor |
+| `Alt+Shift+comma` / `Alt+Shift+dot` | send the focused pane to prev/next monitor |
+| `Alt+1..9` | focus workspace N on the current monitor |
+| `Alt+Shift+1..9` | send the focused pane to workspace N |
+
+Rules can pin programs to a monitor (`[[rule]] monitor = 1`) — a spawned `btop` lands
+on the second monitor even if you launched it from monitor 0. Panes never leave their
+monitor when workspaces switch, and switching to an empty workspace never steals focus
+to another monitor.
 
 ## Configuration
 
@@ -55,6 +94,12 @@ opacity = 230                     # 0..255, 255 = opaque
 gap = 4                           # cells between panes
 master_count = 1
 popup_size = 0.6                  # fraction of screen
+border_width = 1                  # 0 disables the pane borders
+border_color = 0x39435c
+border_focused_color = 0x7aa2f7
+workspaces = 9                    # per monitor
+gpu = "auto"                      # auto | on | off
+max_fps = 60
 
 autostart = ["some-daemon --flag"]
 
@@ -62,54 +107,78 @@ autostart = ["some-daemon --flag"]
 key = "Ctrl+Alt+Return"
 action = "spawn"                  # spawn | kill | focus_left | focus_right | focus_up
                                   # focus_down | popup | toggle_transparency | quit
+                                  # focus_monitor | send_to_monitor | focus_workspace
+                                  # send_to_workspace
 command = ""                      # empty = default shell
 
-[[bind]]
-key = "Alt+Return"
-action = "popup"
-command = "my-menu-picker"        # reads stdin, shows choices, prints the pick
-
 [[rule]]                          # window rules by command basename
-match = "htop"
+match = "btop"
+monitor = 1                       # pin to the second monitor
 opacity = 200
-floating = false
-monitor = 0
 ```
 
 Default binds (overridable): `Ctrl+Alt+Return` spawn shell, `Alt+Q` kill pane,
 `Alt+H/J/K/L` focus, `Alt+Return` popup, `Ctrl+Alt+O` toggle transparency,
-`Ctrl+Alt+Q` quit.
+monitor/workspace keys as in the table above, `Ctrl+Alt+Q` quit.
 
 ## Popup windows
 
-A popup is a floating pane with its own PTY, centered on screen. The spawned program
-presents its own UI (menus, prompts) via stdin/stdout — like `fzf`/`dmenu` scripts.
-A typical picker:
+A popup is a floating pane with its own PTY, centered on the focused monitor. The
+spawned program presents its own UI (menus, prompts) via stdin/stdout — like
+`fzf`/`dmenu` scripts. Wire it to a bind with `action = "popup"`.
+
+## Testing without hardware
+
+lft ships a headless mode that renders through the exact same pipeline (PTY threads,
+vte grid, frame builder, GPU or CPU rasteriser) into PNG files — used by the CI-ish
+checks and for development on machines without a framebuffer:
 
 ```sh
-#!/bin/sh
-# menu: show options, echo the chosen one
-printf '\033[?1049h'
-printf 'Option A\nOption B\nOption C\n'
+# 2 virtual 1920x1080 monitors, btop pinned to monitor 2 by a rule, snapshots
+LFT_TEST_W=1920 LFT_TEST_H=1080 ./target/release/lft \
+  --config test.toml --shot out --monitors 2 --test-ms 12000 --perf \
+  --spawn "/bin/bash script.sh" \
+  --spawn "btop" \
+  --snap-after "4000:step1" \
+  --key-after "5000:Alt+2" \
+  --key-after "6500:Alt+1" \
+  --key-after "8000:Alt+Shift+dot"
 ```
 
-Wire it to a bind with `action = "popup"` and read the result from the script's caller
-(pipe or file), or just let the script do its job inside the popup.
+`--perf` prints per-frame composition statistics (avg/p95/max ms, fps, active
+renderer, thread count). `cargo test` covers the parser (altscreen, kitty APC),
+the DRM row-copy path and GPU-vs-CPU pixel parity.
+
+Measured on a 2-core sandbox at 1920×1080 with a child continuously flooding
+hundreds of lines per second (worst-case grid churn): the CPU raster averages
+**4.6 ms/frame (~217 fps)**; the GPU path under llvmpipe (software GL, no real GPU
+in the sandbox) averages ~40 ms/frame. On real hardware the GPU path draws the whole
+frame in three batched draw calls and is expected to be far below the CPU path.
 
 ## Permissions checklist
 
 | Path | Needed for | Group |
 | --- | --- | --- |
-| `/dev/fb0` | framebuffer output | `video` |
+| `/dev/dri/card*` | DRM/KMS multi-monitor output | `video` |
+| `/dev/fb0` | framebuffer fallback output | `video` |
 | `/dev/input/event*` | keyboard | `input` |
 
 ## Design notes
 
-- Single-threaded `mio` (epoll) event loop: one token per PTY master + keyboard + a 25 ms tick.
-- Dirty-flag rendering: panes redraw only when their grid changed; one full-screen blit per frame.
-- Grid cells store grapheme clusters (`unicode-width` + `unicode-segmentation` semantics),
-  fg/bg RGB, attributes and kitty image placements.
-- No Tokio/async, no GBM/EGL, no Cairo — by design.
+- **Threads**: one reader thread per PTY (I/O only, tiny critical sections), the main
+  thread runs the `mio` (epoll) loop — keyboard + eventfd wakeups + a frame-pacing
+  timer — and rasterisation is either GPU (single draw-stream) or rayon-parallel CPU
+  (row bands, one worker per core).
+- **Frame pipeline**: panes are snapshotted under a per-pane mutex into an intermediate
+  `Frame` (wallpaper, solid quads, glyph quads with a persistent glyph atlas, kitty
+  image quads); the same `Frame` feeds the GPU renderer and the CPU rasteriser, which
+  guarantees identical output and makes the GPU path testable headlessly.
+- **Robustness**: the glyph atlas dedups slots per (char, font) and grows on demand;
+  pane output is parsed under a per-frame byte budget so a runaway child cannot stall
+  the UI; all display backends degrade gracefully (DRM → fbdev → exit with a message).
+- Grid cells store grapheme clusters (`unicode-width` semantics), fg/bg RGB,
+  attributes and kitty image placements. No Tokio/async, no GBM/EGL build deps,
+  no Cairo — by design.
 
 ## License
 

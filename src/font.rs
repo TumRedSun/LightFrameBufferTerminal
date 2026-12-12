@@ -30,7 +30,11 @@ impl Fonts {
             match std::fs::read(p) {
                 Ok(bytes) => match Font::from_bytes(
                     bytes,
-                    FontSettings { collection_index: 0, scale: px, load_substitutions: true },
+                    FontSettings {
+                        collection_index: 0,
+                        scale: px,
+                        load_substitutions: true,
+                    },
                 ) {
                     Ok(f) => fonts.push(f),
                     Err(e) => eprintln!("lft: font {p}: {e}"),
@@ -48,7 +52,11 @@ impl Fonts {
                 if let Ok(bytes) = std::fs::read(p) {
                     if let Ok(f) = Font::from_bytes(
                         bytes,
-                        FontSettings { collection_index: 0, scale: px, load_substitutions: true },
+                        FontSettings {
+                            collection_index: 0,
+                            scale: px,
+                            load_substitutions: true,
+                        },
                     ) {
                         fonts.push(f);
                     }
@@ -74,7 +82,14 @@ impl Fonts {
         let m = fonts[0].rasterize('M', px).0;
         let cell_w = (m.advance_width.max(1.0)).ceil() as usize;
 
-        Some(Fonts { fonts, px, cell_w, cell_h, ascent, cache: HashMap::new() })
+        Some(Fonts {
+            fonts,
+            px,
+            cell_w,
+            cell_h,
+            ascent,
+            cache: HashMap::new(),
+        })
     }
 
     /// Rasterize a cluster's first char, choosing the first font that has it.
@@ -97,6 +112,10 @@ impl Fonts {
             })
         });
         self.cache.get(&key).unwrap().as_ref()
+    }
+
+    pub fn pick_font_index(&self, c: char) -> usize {
+        self.pick_font(c)
     }
 
     fn pick_font(&self, c: char) -> usize {

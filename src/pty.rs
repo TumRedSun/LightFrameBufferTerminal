@@ -38,7 +38,14 @@ pub fn spawn_pty(
     let mut master: RawFd = -1;
     let mut slave: RawFd = -1;
     unsafe {
-        if libc::openpty(&mut master, &mut slave, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut()) != 0 {
+        if libc::openpty(
+            &mut master,
+            &mut slave,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        ) != 0
+        {
             eprintln!("lft: openpty failed");
             return None;
         }
@@ -75,10 +82,13 @@ pub fn spawn_pty(
         }
         libc::close(master);
 
-        let term = std::env::var("TERM").unwrap_or_else(|_| "xterm-kitty".into());
+        let term = std::env::var("TERM").unwrap_or_else(|_| "xterm-256color".into());
         std::env::set_var("TERM", term);
         std::env::set_var("COLORTERM", "truecolor");
         std::env::set_var("SHELL", shell);
+        if std::env::var("LANG").is_err() {
+            std::env::set_var("LANG", "C.UTF-8");
+        }
         if let Ok(home) = std::env::var("HOME") {
             std::env::set_var("PWD", &home);
         }
@@ -90,19 +100,18 @@ pub fn spawn_pty(
             let argv: [*const libc::c_char; 2] = [sh.as_ptr(), null];
             libc::execvp(sh.as_ptr(), argv.as_ptr());
         } else {
+            // exec the command directly (PATH lookup via execvp)
             let parts: Vec<&str> = command.split_whitespace().collect();
             if parts.is_empty() {
                 libc::_exit(127);
             }
-            let c0 = CString::new(shell).unwrap();
-            let cc = CString::new(parts[0]).unwrap();
-            let mut argv: Vec<CString> = vec![c0.clone(), cc];
-            for a in &parts[1..] {
+            let mut argv: Vec<CString> = Vec::new();
+            for a in &parts {
                 argv.push(CString::new(*a).unwrap_or_default());
             }
             let mut ptrs: Vec<*const libc::c_char> = argv.iter().map(|s| s.as_ptr()).collect();
             ptrs.push(std::ptr::null());
-            libc::execvp(c0.as_ptr(), ptrs.as_ptr());
+            libc::execvp(argv[0].as_ptr(), ptrs.as_ptr());
         }
         // exec failed
         eprintln!("lft: exec failed");

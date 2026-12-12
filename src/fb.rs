@@ -115,7 +115,9 @@ pub struct FbScreen {
 impl FbScreen {
     pub fn open() -> Option<FbScreen> {
         let path = std::env::var("LFT_FB").unwrap_or_else(|_| "/dev/fb0".into());
-        let file = File::open(&path).ok().or_else(|| File::options().write(true).open(&path).ok())?;
+        let file = File::open(&path)
+            .ok()
+            .or_else(|| File::options().write(true).open(&path).ok())?;
         let fd = file.as_raw_fd();
 
         let mut var = FbVarScreeninfo::default();
@@ -167,9 +169,15 @@ impl FbScreen {
                 // 32-bit layouts, offsets 0/8/16 (transp takes 24)
                 (16, 8, 0, 32) => pack_native_rgb,
                 (0, 8, 16, 32) => pack_native_bgr,
-                (8, 16, 24, 32) => |r, g, b| ((r as u32) << 24) | ((g as u32) << 16) | ((b as u32) << 8),
-                (24, 16, 8, 32) => |r, g, b| ((r as u32) << 24) | ((g as u32) << 16) | ((b as u32) << 8),
-                (0, 16, 24, 32) => |r, g, b| ((b as u32) << 24) | ((g as u32) << 16) | ((r as u32) << 8),
+                (8, 16, 24, 32) => {
+                    |r, g, b| ((r as u32) << 24) | ((g as u32) << 16) | ((b as u32) << 8)
+                }
+                (24, 16, 8, 32) => {
+                    |r, g, b| ((r as u32) << 24) | ((g as u32) << 16) | ((b as u32) << 8)
+                }
+                (0, 16, 24, 32) => {
+                    |r, g, b| ((b as u32) << 24) | ((g as u32) << 16) | ((r as u32) << 8)
+                }
                 _ => pack_native_rgb,
             }
         }
@@ -181,7 +189,15 @@ impl FbScreen {
         }
         let pack = pack_generic(var.red_offset, var.green_offset, var.blue_offset, bpp);
 
-        Some(FbScreen { file, map: map as *mut u8, map_len, width, height, pitch, pack })
+        Some(FbScreen {
+            file,
+            map: map as *mut u8,
+            map_len,
+            width,
+            height,
+            pitch,
+            pack,
+        })
     }
 
     /// Present a full-screen XRGB u32 buffer (width x height).
@@ -230,9 +246,19 @@ impl Drop for FbScreen {
     }
 }
 
-pub fn rgb_r(p: u32) -> u8 { (p >> 16) as u8 }
-pub fn rgb_g(p: u32) -> u8 { (p >> 8) as u8 }
-pub fn rgb_b(p: u32) -> u8 { p as u8 }
+// SAFETY: the mmap pointer is owned exclusively by this struct and only ever
+// used from the main thread (present()); the File handle is a normal fd.
+unsafe impl Send for FbScreen {}
+
+pub fn rgb_r(p: u32) -> u8 {
+    (p >> 16) as u8
+}
+pub fn rgb_g(p: u32) -> u8 {
+    (p >> 8) as u8
+}
+pub fn rgb_b(p: u32) -> u8 {
+    p as u8
+}
 
 /// Normal blend: src over dst, both XRGB opaque values, src alpha 0..=255.
 #[inline]

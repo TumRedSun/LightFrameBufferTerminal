@@ -61,15 +61,18 @@ jobs:
           ls -la
           tar czf lft-nightly.tar.gz lft-*
       - name: Create dated nightly release (accumulates)
-        uses: softprops/action-gh-release@v2
-        with:
-          tag_name: nightly-${{ github.run_id }}
-          name: nightly-${{ github.run_id }}
-          body: "Automated nightly build. Binaries: x86_64/x86/arm32/arm64, glibc/musl."
-          prerelease: true
-          files: |
-            dist-all/lft-nightly.tar.gz
-            dist-all/lft-*
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="nightly-${{ github.run_id }}"
+          cd dist-all
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$TAG" lft-nightly.tar.gz lft-* --clobber --repo "$GITHUB_REPOSITORY"
+          else
+            gh release create "$TAG" --title "$TAG" --prerelease \
+              --notes "Automated nightly build. Binaries: x86_64/x86/arm32/arm64, glibc/musl." \
+              --repo "$GITHUB_REPOSITORY" lft-nightly.tar.gz lft-*
+          fi
       - name: Update rolling "latest" release
         env:
           GH_TOKEN: ${{ github.token }}

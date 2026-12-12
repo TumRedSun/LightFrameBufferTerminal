@@ -78,7 +78,9 @@ jobs:
         run: |
           cd dist-all
           gh release view latest --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1 || \
-            gh release create latest --title latest --prerelease \
+            gh release create latest --title latest \
               --notes "Rolling nightly build (always overwritten). Old dated nightlies are kept." \
               --repo "$GITHUB_REPOSITORY"
           gh release upload latest lft-* --clobber --repo "$GITHUB_REPOSITORY"
+          # make sure it never shows up as a pre-release
+          gh release edit latest --prerelease=false --draft=false --latest=true --repo "$GITHUB_REPOSITORY"

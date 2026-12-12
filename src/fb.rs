@@ -5,8 +5,18 @@
 use std::fs::File;
 use std::os::unix::io::AsRawFd;
 
-const FBIOGET_VSCREENINFO: libc::c_ulong = 0x4600;
-const FBIOGET_FSCREENINFO: libc::c_ulong = 0x4602;
+const FBIOGET_VSCREENINFO: u64 = 0x4600;
+const FBIOGET_FSCREENINFO: u64 = 0x4602;
+
+// glibc's ioctl takes c_ulong, musl's takes c_int.
+#[cfg(target_env = "musl")]
+fn ioctl_req(req: u64) -> libc::c_int {
+    req as libc::c_int
+}
+#[cfg(not(target_env = "musl"))]
+fn ioctl_req(req: u64) -> libc::c_ulong {
+    req as libc::c_ulong
+}
 
 #[repr(C)]
 #[derive(Default, Clone, Copy)]
@@ -111,11 +121,11 @@ impl FbScreen {
         let mut var = FbVarScreeninfo::default();
         let mut fix = FbFixScreeninfo::default();
         unsafe {
-            if libc::ioctl(fd, FBIOGET_VSCREENINFO, &mut var as *mut _) != 0 {
+            if libc::ioctl(fd, ioctl_req(FBIOGET_VSCREENINFO), &mut var as *mut _) != 0 {
                 eprintln!("lft: {path}: FBIOGET_VSCREENINFO failed");
                 return None;
             }
-            if libc::ioctl(fd, FBIOGET_FSCREENINFO, &mut fix as *mut _) != 0 {
+            if libc::ioctl(fd, ioctl_req(FBIOGET_FSCREENINFO), &mut fix as *mut _) != 0 {
                 eprintln!("lft: {path}: FBIOGET_FSCREENINFO failed");
                 return None;
             }

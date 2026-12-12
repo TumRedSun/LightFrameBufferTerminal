@@ -1,0 +1,93 @@
+# Example lft configuration.
+# Copy to ~/.config/lft/lft.toml and edit.
+# Every field is optional — delete what you don't need.
+
+shell = "/bin/bash"
+
+# Font chain: first is primary, the rest are fallbacks.
+# Put a Nerd Font last so PUA icon glyphs resolve.
+fonts = [
+  "/usr/share/fonts/truetype/jetbrains/JetBrainsMono-Regular.ttf",
+  "/usr/share/fonts/truetype/jetbrains/JetBrainsMonoNerdFont-Regular.ttf",
+]
+
+font_size = 14.0
+
+background_image = ""           # e.g. "/home/user/wallpapers/bg.jpg"
+background_color = 0x14161a     # RGB hex
+
+opacity = 230                   # default pane opacity, 0..255
+gap = 4                         # gap between panes (in font cells)
+master_count = 1                # panes in the master column
+popup_size = 0.6                # popup width/height as fraction of screen
+
+autostart = [
+  # "nm-applet",
+  # "picom --experimental-backends",
+]
+
+# --- key bindings -----------------------------------------------------
+# Modifier names: Ctrl, Alt, Shift, Super. Key names: letters, digits,
+# f1..f12, return, esc, tab, space, backspace, delete, insert, home, end,
+# pageup, pagedown, up, down, left, right, comma, dot, slash, minus, equal, ...
+#
+# Actions: spawn, kill, focus_left, focus_right, focus_up, focus_down,
+#          popup, toggle_transparency, quit
+
+[[bind]]
+key = "Ctrl+Alt+Return"
+action = "spawn"                # empty command = default shell
+command = ""
+
+[[bind]]
+key = "Alt+Return"
+action = "popup"
+command = "fzf"                 # popup panes run their own PTY
+
+[[bind]]
+key = "Ctrl+Alt+T"
+action = "spawn"
+command = "htop"
+
+[[bind]]
+key = "Alt+Q"
+action = "kill"
+
+[[bind]]
+key = "Ctrl+Alt+Q"
+action = "quit"
+
+[[bind]]
+key = "Alt+H"
+action = "focus_left"
+
+[[bind]]
+key = "Alt+L"
+action = "focus_right"
+
+[[bind]]
+key = "Alt+K"
+action = "focus_up"
+
+[[bind]]
+key = "Alt+J"
+action = "focus_down"
+
+[[bind]]
+key = "Ctrl+Alt+O"
+action = "toggle_transparency"
+
+# --- window rules -----------------------------------------------------
+# `match` is a substring of the spawned command's basename.
+
+[[rule]]
+match = "htop"
+opacity = 255
+floating = false
+monitor = 0
+
+[[rule]]
+match = "my-menu-picker"
+opacity = 255
+floating = true
+monitor = 0

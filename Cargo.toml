@@ -1,0 +1,32 @@
+[package]
+name = "lightframebufferterminal"
+version = "0.1.0"
+edition = "2021"
+description = "Lightweight Linux framebuffer terminal emulator: no X11/Wayland, tiling, transparency, kitty graphics, Nerd Fonts, popups."
+license = "GPL-3.0-only"
+repository = "https://github.com/TumRedSun/LightFrameBufferTerminal"
+keywords = ["terminal", "framebuffer", "drm", "kitty-protocol", "tiling"]
+categories = ["command-line-utilities"]
+
+[[bin]]
+name = "lft"
+path = "src/main.rs"
+
+[dependencies]
+libc = "0.2"
+vte = "0.13"
+fontdue = "0.9"
+evdev = "0.12"
+mio = { version = "1.0", features = ["os-ext"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+base64 = "0.22"
+unicode-width = "0.2"
+serde = { version = "1", features = ["derive"] }
+toml = "0.8"
+
+[profile.release]
+opt-level = 2
+lto = true
+codegen-units = 1
+strip = true
+panic = "abort"

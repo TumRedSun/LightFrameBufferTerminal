@@ -1,0 +1,84 @@
+name: nightly
+
+on:
+  push:
+    branches: [main]
+  schedule:
+    - cron: "0 2 * * *" # daily 02:00 UTC
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { target: x86_64-unknown-linux-gnu,      name: x86_64-gnu }
+          - { target: x86_64-unknown-linux-musl,     name: x86_64-musl }
+          - { target: aarch64-unknown-linux-gnu,     name: arm64-gnu }
+          - { target: aarch64-unknown-linux-musl,    name: arm64-musl }
+          - { target: i686-unknown-linux-gnu,        name: x86-gnu }
+          - { target: i686-unknown-linux-musl,       name: x86-musl }
+          - { target: armv7-unknown-linux-gnueabihf, name: arm32-gnu }
+          - { target: armv7-unknown-linux-musleabihf, name: arm32-musl }
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust target
+        run: rustup target add ${{ matrix.target }}
+      - name: Install cross
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cross
+      - name: Build
+        run: cross build --release --target ${{ matrix.target }}
+      - name: Package
+        run: |
+          mkdir -p dist
+          cp target/${{ matrix.target }}/release/lft dist/lft-${{ matrix.name }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: lft-${{ matrix.name }}
+          path: dist/*
+          retention-days: 7
+
+  release:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist-all
+          merge-multiple: true
+      - name: Prepare
+        run: |
+          cd dist-all
+          chmod +x lft-*
+          ls -la
+          tar czf lft-nightly.tar.gz lft-*
+      - name: Create dated nightly release (accumulates)
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: nightly-${{ github.run_id }}
+          name: nightly-${{ github.run_id }}
+          body: "Automated nightly build. Binaries: x86_64/x86/arm32/arm64, glibc/musl."
+          prerelease: true
+          files: |
+            dist-all/lft-nightly.tar.gz
+            dist-all/lft-*
+      - name: Update rolling "latest" release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cd dist-all
+          if gh release view latest --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload latest lft-nightly.tar.gz lft-* --clobber --repo "$GITHUB_REPOSITORY"
+          else
+            gh release create latest --title latest --prerelease \
+              --notes "Rolling nightly build (always overwritten). Old dated nightlies are kept." \
+              --repo "$GITHUB_REPOSITORY" lft-nightly.tar.gz lft-*
+          fi

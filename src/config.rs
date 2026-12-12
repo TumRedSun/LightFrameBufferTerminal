@@ -51,6 +51,10 @@ pub struct Config {
     pub border: Option<BorderCfg>,
     /// Screencast server (screenshots/streaming for a future TUI discord client).
     pub stream: Option<StreamSection>,
+    /// Minimal xdg-desktop-portal replacement: programs ask the socket for a
+    /// screenshot/screencast, lft shows a chooser popup (monitor or window),
+    /// only the picked source is handed over.  Audio always rides along.
+    pub portal: Option<PortalSection>,
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
@@ -82,6 +86,37 @@ pub struct StreamSection {
     pub audio_cmd: String,
     /// Start the server at launch; otherwise use the toggle_stream bind.
     pub autostart: bool,
+}
+
+/// [portal] section. Present-but-empty means enabled with defaults.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct PortalSection {
+    /// Serve the portal socket. Default true.
+    pub enabled: bool,
+    /// Socket path override. Default $XDG_RUNTIME_DIR/lft-portal.sock.
+    pub socket: String,
+    /// Stream audio alongside every screencast. Default true.
+    pub audio: bool,
+    /// JPEG frame rate cap for screencasts. Default 30.
+    pub fps: u32,
+}
+
+impl Default for PortalSection {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            socket: String::new(),
+            audio: true,
+            fps: 30,
+        }
+    }
+}
+
+impl PortalSection {
+    pub fn fps_eff(&self) -> u32 {
+        if self.fps == 0 { 30 } else { self.fps.min(60) }
+    }
 }
 
 impl StreamSection {
@@ -266,6 +301,24 @@ border_focused_color = 0x222222
         assert_eq!(w, 1);
         assert_eq!(col, 0x39435c);
         assert_eq!(act, 0x7aa2f7);
+    }
+
+    #[test]
+    fn portal_defaults() {
+        let c: Config = toml::from_str("# nothing").unwrap();
+        let p = c.portal.clone().unwrap_or_default();
+        assert!(p.enabled);
+        assert!(p.audio);
+        assert_eq!(p.fps_eff(), 30);
+        let t = r#"
+[portal]
+enabled = false
+socket = '/tmp/x.sock'
+"#;
+        let c: Config = toml::from_str(t).unwrap();
+        let p = c.portal.unwrap();
+        assert!(!p.enabled);
+        assert_eq!(p.socket, "/tmp/x.sock");
     }
 
     #[test]

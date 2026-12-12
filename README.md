@@ -30,9 +30,17 @@ windows are all built in.
   chunked transfer (`m=1`).
 - **Master/stack tiling** with gaps, keyboard focus navigation, centered popup panes,
   visible borders (separate colors for focused/unfocused panes, `[border]` in config).
-- **Screenshots** — `Print` dumps every monitor's composited frame to `screenshot_dir`.
+- **Screenshots** — `Ctrl+Print` dumps every monitor's composited frame to `screenshot_dir`;
+  `Print` opens the interactive region selector (frozen whitened frame, space = point 1,
+  arrows = cursor, enter = grab) and puts the cropped PNG straight into the clipboard.
 - **Screencast server** — TCP stream of JPEG frames per monitor + raw PCM audio from
   pipewire (`pw-record`), ready for a TUI discord client / ffmpeg / vlc.
+- **Portal (minimal xdg-desktop-portal)** — any program asks the unix socket for a
+  screenshot or a screencast; lft pops up a chooser (monitors or visible windows) and
+  only the picked source is handed over. Audio always rides along with streams.
+- **System clipboard** — text, files and images, exposed to every program on the machine
+  via `lft clip` (unix socket) and OSC 52 from apps inside the terminal; `Ctrl+V` pastes
+  text, quoted file paths, and images (rendered inline via the kitty protocol + path).
 - **Transparency** — per-pane alpha blended over the background image.
 - **Background image** — any PNG/JPEG, cover-scaled per monitor at startup.
 - **Nerd Fonts** — font fallback chain: second font in `fonts` acts as the icon font.
@@ -105,7 +113,7 @@ border_focused_color = 0x7aa2f7
 # width  = 2
 # color  = 0x39435c     # unfocused panes
 # active = 0x7aa2f7     # the focused pane
-screenshot_dir = "~/Pictures"     # where the Print bind saves PNGs
+screenshot_dir = "~/Pictures"     # where Print/Ctrl+Print save PNGs
 workspaces = 9                    # per monitor
 gpu = "auto"                      # auto | on | off
 max_fps = 60
@@ -117,7 +125,8 @@ key = "Ctrl+Alt+Return"
 action = "spawn"                  # spawn | kill | focus_left | focus_right | focus_up
                                   # focus_down | popup | toggle_transparency | quit
                                   # focus_monitor | send_to_monitor | focus_workspace
-                                  # send_to_workspace | screenshot | toggle_stream
+                                  # send_to_workspace | screenshot | screenshot_region
+                                  # paste | toggle_stream
 command = ""                      # empty = default shell
 
 [[rule]]                          # window rules by command basename
@@ -128,14 +137,88 @@ opacity = 200
 
 Default binds (overridable): `Ctrl+Alt+Return` spawn shell, `Alt+Q` kill pane,
 `Alt+H/J/K/L` focus, `Alt+Return` popup, `Ctrl+Alt+O` toggle transparency,
-`Print` screenshot, `Ctrl+Alt+S` toggle the stream server,
+`Print` interactive region shot, `Ctrl+Print` full-monitor screenshots,
+`Ctrl+V` paste clipboard, `Ctrl+Alt+S` toggle the stream server,
 monitor/workspace keys as in the table above, `Ctrl+Alt+Q` quit.
+
+## Interactive screenshots (region select)
+
+`Print` freezes the screen: the frame slightly whitens and stays frozen while the
+system keeps running behind it. Then:
+
+| Key | Action |
+| --- | --- |
+| `Space` | set point 1 ("точка 1") at the cursor |
+| `arrows` | move the crosshair cursor (8 px; with `Shift` — 1 px) |
+| `Enter` | grab the rect between point 1 and the cursor -> clipboard |
+| `Esc` | cancel |
+
+The grabbed region is stored as a PNG in the lft clipboard **and** saved to
+`screenshot_dir/lft-shot-<unixtime>.png`. `Ctrl+Print` keeps the old behaviour
+(full-monitor screenshots to disk, no dialog).
+
+## Clipboard (system-wide, paste files/images into the terminal)
+
+One clipboard holds text, file references or a PNG image. It is exposed to every
+program on the machine over a unix socket (`$XDG_RUNTIME_DIR/lft-clipboard.sock`;
+children of lft inherit `LFT_CLIP_SOCKET`), with a ready-made CLI client:
+
+```sh
+lft clip copy "text to share"    # set text
+lft clip copyfile report.pdf     # set a file reference
+lft clip copyimage shot.png      # set raw PNG bytes
+lft clip paste                   # print contents (text / paths / raw PNG)
+```
+
+Apps running inside the terminal can set it the standard way with OSC 52
+(`\x1b]52;c;<base64>\x07` — works from vim, tmux, etc.).
+
+`Ctrl+V` pastes into the focused pane:
+
+- **text** — written to the PTY as-is;
+- **files** — shell-quoted absolute paths, ready for the command line;
+- **image** — saved to `screenshot_dir/lft-pasted-<unixtime>.png`, rendered inline
+  in the terminal via the kitty graphics protocol, and its path written to the PTY.
+
+## Portal (minimal xdg-desktop-portal, demo-oriented)
+
+Any program can request a screenshot or a screencast of the screen from the
+portal socket (`$XDG_RUNTIME_DIR/lft-portal.sock`, override with `LFT_PORTAL_SOCKET`
+or `[portal] socket`). lft pops up an in-compositor chooser listing **monitors and
+visible windows**; you pick with `up`/`down` + `enter` (`esc` = refuse), and only
+the picked source is handed to the requester:
+
+```toml
+[portal]
+enabled = true       # serve the socket (default)
+socket = ""          # override path
+audio = true         # streams always carry audio
+fps = 30             # JPEG frame rate cap
+```
+
+Requests (LF-terminated lines) and ready-made CLI clients:
+
+```sh
+lft portal screenshot out.png   # -> ok <w> <h> <len>\n + raw RGB8 (after you pick)
+lft portal stream 5 frames/     # -> ok\n + LFTSTREAM2 binary (see src/portal.rs)
+lft portal stream               # 5 s of JPEG frames + audio.pcm into ./
+```
+
+Stream wire format: header `"LFTSTREAM2"`, kind (`M` monitor / `W` window),
+width, height, audio flag, 48000/2/16; then `'V'` JPEG and `'A'` PCM s16le
+packets. The PCM comes from the same `[stream] audio_cmd` pipewire recorder —
+**audio is always transmitted** with the video of whatever source you picked.
+
+A future TUI discord client just connects to the portal socket and streams the
+picked source; `lft clip` gives it the microphone-independent audio pipeline and
+clipboard interop for free.
 
 ## Screenshots
 
-`Print` (or any bind with `action = "screenshot"`) dumps the composited buffer of
+`Ctrl+Print` (or any bind with `action = "screenshot"`) dumps the composited buffer of
 every monitor into `screenshot_dir` as `lft-<unixtime>-m<N>.png` — exactly what is
-on screen, wallpaper, transparency and borders included.
+on screen, wallpaper, transparency and borders included. `Print` runs the interactive
+region selector described above.
 
 ## Screencast server (screen + audio streaming)
 

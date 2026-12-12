@@ -4,6 +4,9 @@
 use std::ffi::CString;
 use std::os::unix::io::RawFd;
 
+/// Force a fd into raw mode (kept for tools/debugging; the compositor
+/// deliberately leaves the pty termios in its cooked default).
+#[allow(dead_code)]
 pub fn set_raw(fd: RawFd) {
     let mut tio = unsafe { std::mem::zeroed::<libc::termios>() };
     unsafe {
@@ -50,8 +53,11 @@ pub fn spawn_pty(
             return None;
         }
     }
-    set_raw(master);
-    set_raw(slave);
+    // Leave the pty termios at the openpty default (cooked: ONLCR, ISIG,
+    // ECHO...).  cfmakeraw here would break "\n" output (no \r), Ctrl+C
+    // and echo for every child; the shell/TUI apps set the modes they need
+    // themselves.  The compositor side reads the master directly, which is
+    // unaffected by the line discipline's input-side processing.
     set_winsize(master, cols, rows);
 
     let pid = unsafe { libc::fork() };

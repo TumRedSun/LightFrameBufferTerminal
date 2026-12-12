@@ -46,8 +46,10 @@ autostart = [
 ]
 
 # --- screenshots ------------------------------------------------------
-# Where the "screenshot" action (default bind: Print) saves PNGs of every
-# monitor. "~" is expanded.
+# Where the screenshot actions save PNGs. "~" is expanded.
+#   Print       interactive region shot (whitens screen: space = point 1,
+#               arrows = cursor, enter = grab) -> clipboard + PNG here
+#   Ctrl+Print  full-monitor screenshots to disk, no dialog
 screenshot_dir = "~/Pictures"
 
 # --- key bindings -----------------------------------------------------
@@ -108,6 +110,8 @@ action = "toggle_transparency"
 # Alt+Shift+comma / Alt+Shift+dot   send focused pane to prev/next monitor
 # Alt+1..9                    focus workspace N on the current monitor
 # Alt+Shift+1..9              send focused pane to workspace N
+# Print / Ctrl+Print          interactive region shot / full screenshots
+# Ctrl+V                      paste the lft clipboard into the focused pane
 
 # --- window rules -----------------------------------------------------
 # `match` is a substring of the spawned command's basename.
@@ -127,6 +131,18 @@ match = "my-menu-picker"
 opacity = 255
 floating = true
 monitor = 0
+
+# --- portal (minimal xdg-desktop-portal, demo-oriented) --------------
+# Programs ask the unix socket for a screenshot/screencast; lft shows a
+# chooser popup (monitors / visible windows) and hands over only the picked
+# source. CLI clients: `lft portal screenshot out.png`, `lft portal stream 5 dir`.
+# Audio is always streamed alongside video (PCM from [stream] audio_cmd).
+#
+# [portal]
+# enabled = true           # serve the socket (default true)
+# socket = ""              # override path (default $XDG_RUNTIME_DIR/lft-portal.sock)
+# audio = true             # streams carry PCM audio
+# fps = 30                 # JPEG frame rate cap
 
 # --- screencast server (screenshots/streaming for external clients) ---
 # A small TCP server that hands out JPEG frames of every monitor plus raw

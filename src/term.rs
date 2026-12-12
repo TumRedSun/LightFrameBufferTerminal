@@ -418,6 +418,20 @@ impl vte::Perform for Term {
         if params.len() >= 2 && params[0] == b"0" || params.len() >= 2 && params[0] == b"2" {
             self.title = String::from_utf8_lossy(params[1]).into_owned();
         }
+        // OSC 52: clipboard set from inside the terminal (vim/tmux/…).
+        // params: ["52", selection ("c"/"s"/""), base64 payload]
+        if params.len() >= 3 && params[0] == b"52" {
+            let sel = String::from_utf8_lossy(params[1]);
+            if sel.is_empty() || sel.contains('c') || sel.contains('s') || sel.contains('*') {
+                let data = params[2];
+                if data != b"?" {
+                    use base64::Engine;
+                    if let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(data) {
+                        crate::clip::set_text(String::from_utf8_lossy(&bytes).into_owned());
+                    }
+                }
+            }
+        }
     }
 
     fn csi_dispatch(&mut self, params: &Params, intermediates: &[u8], _ignore: bool, action: char) {

@@ -9,6 +9,7 @@
 //! (EGL/GLES2 or GLX, runtime-loaded) with a rayon-parallel CPU fallback
 //! that uses every core.
 
+mod clip;
 mod config;
 mod fb;
 mod font;
@@ -16,6 +17,8 @@ mod frame;
 mod gpu;
 mod input;
 mod layout;
+mod overlay;
+mod portal;
 mod pty;
 mod render;
 mod screen;
@@ -24,11 +27,12 @@ mod stream;
 mod term;
 
 use frame::GlyphAtlas;
-use layout::{Pane, PaneShared, TermState, Wm};
+use layout::{Pane, PaneShared, Rect, TermState, Wm};
 use mio::unix::SourceFd;
 use mio::{Events, Interest, Poll, Token};
 use screen::Screen;
 use std::io::Write;
+use std::os::unix::net::UnixStream;
 use std::os::unix::io::RawFd;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
@@ -313,6 +317,51 @@ enum Outcome {
     Quit,
 }
 
+// ---------------------------------------------------------------------------
+// UI modes: normal tiling, portal chooser popup, interactive shot selection
+// ---------------------------------------------------------------------------
+
+enum UiMode {
+    Normal,
+    /// Portal request awaiting a source pick (monitors / visible windows).
+    Chooser(Chooser),
+    /// Interactive screenshot: frozen frame, space = point 1, arrows =
+    /// cursor, enter = grab the region into the clipboard.
+    ShotSel(ShotSel),
+}
+
+struct Chooser {
+    title: String,
+    kind: portal::ReqKind,
+    entries: Vec<ChooserEntry>,
+    sel: usize,
+    client: UnixStream,
+}
+
+enum ChooserEntry {
+    Monitor(usize),
+    /// Pane index into `Wm::panes`.
+    Window(usize),
+}
+
+impl Clone for ChooserEntry {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl Copy for ChooserEntry {}
+
+struct ShotSel {
+    /// Frozen composited buffer of every monitor at activation time.
+    frozen: Vec<Vec<u32>>,
+    monitor: usize,
+    mw: usize,
+    mh: usize,
+    cur: (usize, usize),
+    pt1: Option<(usize, usize)>,
+}
+
 fn exec_action(
     action: &str,
     command: &str,
@@ -480,6 +529,484 @@ fn cell_dims(wm: &Wm) -> (usize, usize) {
     )
 }
 
+// ---------------------------------------------------------------------------
+// Key routing through UI modes
+// ---------------------------------------------------------------------------
+
+#[allow(clippy::too_many_arguments)]
+fn process_key(
+    raw: &input::RawKey,
+    mode: &mut UiMode,
+    wm: &mut Wm,
+    cfg: &config::Config,
+    monitors: &mut [Monitor],
+    fonts: &mut font::Fonts,
+    portal: &Option<portal::Portal>,
+    binds: &[config::Bind],
+    bind_table: &input::BindTable,
+    layout_dirty: &mut bool,
+    streamer: &mut Option<stream::Streamer>,
+    event_tx: &mpsc::Sender<PaneEvent>,
+    wake_fd: RawFd,
+    shell: &str,
+) -> Outcome {
+    match mode {
+        UiMode::Chooser(_) => {
+            let ch = std::mem::replace(mode, UiMode::Normal);
+            if let UiMode::Chooser(ch) = ch {
+                *mode = chooser_key(ch, raw, wm, monitors, fonts, portal);
+            }
+            Outcome::Handled
+        }
+        UiMode::ShotSel(_) => {
+            let sel = match std::mem::replace(mode, UiMode::Normal) {
+                UiMode::ShotSel(sel) => sel,
+                _ => return Outcome::Handled,
+            };
+            let mut sel = sel;
+            if shotsel_key(&mut sel, raw, cfg) {
+                *mode = UiMode::Normal;
+            } else {
+                *mode = UiMode::ShotSel(sel);
+            }
+            Outcome::Handled
+        }
+        UiMode::Normal => {
+            if let Some(bi) = bind_table.match_key(raw) {
+                let b = binds[bi].clone();
+                match b.action.as_str() {
+                    "screenshot_region" => {
+                        *mode = UiMode::ShotSel(enter_shot_sel(wm, monitors));
+                        Outcome::Handled
+                    }
+                    "paste" => {
+                        paste_clipboard(wm, cfg, fonts);
+                        Outcome::Handled
+                    }
+                    _ => exec_action(
+                        &b.action,
+                        &b.command,
+                        wm,
+                        cfg,
+                        shell,
+                        wake_fd,
+                        event_tx,
+                        layout_dirty,
+                        monitors,
+                        streamer,
+                    ),
+                }
+            } else if let Some(bytes) = input::to_pty_bytes(raw) {
+                pty_send(wm, &bytes);
+                Outcome::Handled
+            } else {
+                Outcome::Handled
+            }
+        }
+    }
+}
+
+fn chooser_key(
+    mut ch: Chooser,
+    raw: &input::RawKey,
+    wm: &mut Wm,
+    monitors: &[Monitor],
+    _fonts: &mut font::Fonts,
+    portal: &Option<portal::Portal>,
+) -> UiMode {
+    let code = raw.code;
+    let k = |name: &str| input::keyname_to_code(name).unwrap_or(0);
+    if code == k("up") {
+        ch.sel = ch.sel.saturating_sub(1);
+        return UiMode::Chooser(ch);
+    }
+    if code == k("down") {
+        if ch.sel + 1 < ch.entries.len() {
+            ch.sel += 1;
+        }
+        return UiMode::Chooser(ch);
+    }
+    if code == k("esc") {
+        if let Some(p) = portal {
+            p.answer_cancel(ch.client);
+        }
+        return UiMode::Normal;
+    }
+    if (code == k("enter") || code == k("kpenter")) && !ch.entries.is_empty() {
+        if let Some(p) = portal {
+            resolve_chooser(ch, wm, monitors, p);
+        }
+        return UiMode::Normal;
+    }
+    UiMode::Chooser(ch) // everything else is swallowed while choosing
+}
+
+fn resolve_chooser(
+    ch: Chooser,
+    wm: &mut Wm,
+    monitors: &[Monitor],
+    portal: &portal::Portal,
+) {
+    let Some(entry) = ch.entries.get(ch.sel).copied() else {
+        portal.answer_cancel(ch.client);
+        return;
+    };
+    match ch.kind {
+        portal::ReqKind::Screenshot => {
+            let (w, h, rgb) = match entry {
+                ChooserEntry::Monitor(mi) => {
+                    let mi = mi.min(monitors.len().saturating_sub(1));
+                    let m = &monitors[mi];
+                    let rect = Rect { x: 0, y: 0, w: m.screen.width(), h: m.screen.height() };
+                    region_rgb(&m.buf, m.screen.width(), rect)
+                }
+                ChooserEntry::Window(pi) => match pane_rect(wm, pi) {
+                    Some((mi, rect)) => {
+                        let m = &monitors[mi];
+                        region_rgb(&m.buf, m.screen.width(), rect)
+                    }
+                    None => {
+                        portal.answer_cancel(ch.client);
+                        return;
+                    }
+                },
+            };
+            portal.answer_screenshot(ch.client, &rgb, w, h);
+        }
+        portal::ReqKind::Stream => {
+            let (source, dims) = match entry {
+                ChooserEntry::Monitor(mi) => {
+                    let mi = mi.min(monitors.len().saturating_sub(1));
+                    (
+                        portal::Source::Monitor(mi),
+                        (monitors[mi].screen.width(), monitors[mi].screen.height()),
+                    )
+                }
+                ChooserEntry::Window(pi) => match pane_rect(wm, pi) {
+                    Some((_, rect)) => (
+                        portal::Source::Pane(wm.panes[pi].id),
+                        (rect.w, rect.h),
+                    ),
+                    None => {
+                        portal.answer_cancel(ch.client);
+                        return;
+                    }
+                },
+            };
+            portal.start_stream(ch.client, source, dims);
+        }
+    }
+}
+
+/// Current rect of a visible pane: (monitor index, rect).
+fn pane_rect(wm: &Wm, pane_idx: usize) -> Option<(usize, Rect)> {
+    let pane = wm.panes.get(pane_idx)?;
+    let (cw, ch) = cell_dims(wm);
+    wm.compute_rects(pane.monitor, cw, ch)
+        .iter()
+        .find(|(i, _)| *i == pane_idx)
+        .map(|(_, r)| (pane.monitor, *r))
+}
+
+fn shotsel_key(sel: &mut ShotSel, raw: &input::RawKey, cfg: &config::Config) -> bool {
+    let code = raw.code;
+    let k = |name: &str| input::keyname_to_code(name).unwrap_or(0);
+    let step = if raw.mods.shift { 1 } else { 8 };
+    let mx = sel.mw.saturating_sub(1);
+    let my = sel.mh.saturating_sub(1);
+    if code == k("up") {
+        sel.cur.1 = sel.cur.1.saturating_sub(step).min(my);
+    } else if code == k("down") {
+        sel.cur.1 = (sel.cur.1 + step).min(my);
+    } else if code == k("left") {
+        sel.cur.0 = sel.cur.0.saturating_sub(step).min(mx);
+    } else if code == k("right") {
+        sel.cur.0 = (sel.cur.0 + step).min(mx);
+    } else if code == k("space") {
+        sel.pt1 = Some(sel.cur);
+    } else if code == k("enter") || code == k("kpenter") {
+        let Some(p1) = sel.pt1 else { return false }; // point 1 not set yet
+        let rect = norm_rect(p1, sel.cur);
+        let (_, _, rgb) = region_rgb(&sel.frozen[sel.monitor], sel.mw, rect);
+        let png = portal::encode_png(&rgb, rect.w as u32, rect.h as u32);
+        clip::set_image(png.clone());
+        let dir = expand_tilde(if cfg.screenshot_dir.is_empty() {
+            "~/Pictures"
+        } else {
+            &cfg.screenshot_dir
+        });
+        let _ = std::fs::create_dir_all(&dir);
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let path = format!("{dir}/lft-shot-{ts}.png");
+        match std::fs::write(&path, &png) {
+            Ok(_) => eprintln!("lft: shot {}x{} -> clipboard + {path}", rect.w, rect.h),
+            Err(e) => eprintln!("lft: shot -> clipboard ({path}: {e})"),
+        }
+        return true;
+    } else if code == k("esc") {
+        eprintln!("lft: shot cancelled");
+        return true;
+    }
+    // everything else is swallowed while selecting
+    false
+}
+
+fn norm_rect(a: (usize, usize), b: (usize, usize)) -> Rect {
+    Rect {
+        x: a.0.min(b.0),
+        y: a.1.min(b.1),
+        w: a.0.abs_diff(b.0) + 1,
+        h: a.1.abs_diff(b.1) + 1,
+    }
+}
+
+/// Grab a rect out of an xrgb buffer as RGB8.
+fn region_rgb(buf: &[u32], buf_w: usize, rect: Rect) -> (usize, usize, Vec<u8>) {
+    let mut rgb = Vec::with_capacity(rect.w * rect.h * 3);
+    for y in rect.y..rect.y + rect.h {
+        let row = y * buf_w;
+        for x in rect.x..rect.x + rect.w {
+            let p = buf[row + x];
+            rgb.push(((p >> 16) & 0xff) as u8);
+            rgb.push(((p >> 8) & 0xff) as u8);
+            rgb.push((p & 0xff) as u8);
+        }
+    }
+    (rect.w, rect.h, rgb)
+}
+
+fn enter_shot_sel(wm: &Wm, monitors: &[Monitor]) -> ShotSel {
+    let mi = wm.active_monitor.min(monitors.len().saturating_sub(1));
+    let (mw, mh) = (monitors[mi].screen.width(), monitors[mi].screen.height());
+    ShotSel {
+        frozen: monitors.iter().map(|m| m.buf.clone()).collect(),
+        monitor: mi,
+        mw,
+        mh,
+        cur: (mw / 2, mh / 2),
+        pt1: None,
+    }
+}
+
+fn paste_clipboard(wm: &mut Wm, cfg: &config::Config, fonts: &mut font::Fonts) {
+    match clip::get() {
+        clip::Clip::Empty => eprintln!("lft: paste: clipboard is empty"),
+        clip::Clip::Text(t) => pty_send(wm, t.as_bytes()),
+        clip::Clip::Files(v) => {
+            let s = v
+                .iter()
+                .map(|p| shell_quote(p))
+                .collect::<Vec<_>>()
+                .join(" ");
+            pty_send(wm, s.as_bytes());
+        }
+        clip::Clip::Image(png) => {
+            // save it so the shell can reference the file, then display it
+            // inline in the terminal via the kitty graphics protocol
+            let dir = expand_tilde(if cfg.screenshot_dir.is_empty() {
+                "~/Pictures"
+            } else {
+                &cfg.screenshot_dir
+            });
+            let _ = std::fs::create_dir_all(&dir);
+            let ts = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis())
+                .unwrap_or(0);
+            let path = format!("{dir}/lft-pasted-{ts}.png");
+            if let Err(e) = std::fs::write(&path, &png) {
+                eprintln!("lft: paste: {path}: {e}");
+                return;
+            }
+            let Some(fi) = wm.focused_idx() else { return };
+            let dims = image::load_from_memory(&png)
+                .map(|i| (i.width() as usize, i.height() as usize))
+                .unwrap_or((100, 100));
+            let (cw, chh) = (fonts.cell_w.max(1), fonts.cell_h.max(1));
+            let mon = &wm.monitors[wm.panes[fi].monitor];
+            let max_w_cells = (((mon.w as f32) * 0.6) as usize / cw).clamp(4, 60);
+            let cells_w = (dims.0 / cw).clamp(2, max_w_cells);
+            let cells_h =
+                ((cells_w * cw * dims.1 / dims.0.max(1)) / chh).clamp(2, 40);
+            let bytes = build_kitty_bytes(&path, cw, chh, cells_w as u32, cells_h as u32);
+            let pane = &mut wm.panes[fi];
+            {
+                let mut st = pane.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+                let TermState { parser, term } = &mut *st;
+                term.feed(parser, &bytes);
+            }
+            pane.mark_dirty();
+            pty_send(wm, path.as_bytes());
+            eprintln!("lft: pasted image -> {path}");
+        }
+    }
+}
+
+fn shell_quote(p: &str) -> String {
+    if !p.is_empty()
+        && p.chars()
+            .all(|c| c.is_ascii_alphanumeric() || "-_./:,+".contains(c))
+    {
+        p.to_string()
+    } else {
+        format!("'{}'", p.replace('\'', "'\\''"))
+    }
+}
+
+fn pty_send(wm: &Wm, bytes: &[u8]) {
+    if let Some(fi) = wm.focused_idx() {
+        let fd = wm.panes[fi].master;
+        unsafe {
+            libc::write(fd, bytes.as_ptr() as *const libc::c_void, bytes.len());
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Overlay rendering (portal chooser / screenshot selection)
+// ---------------------------------------------------------------------------
+
+fn draw_shot_sel_overlay(
+    sel: &ShotSel,
+    monitors: &mut [Monitor],
+    fonts: &mut font::Fonts,
+    accent: u32,
+) {
+    let mi = sel.monitor.min(monitors.len().saturating_sub(1));
+    let mon = &mut monitors[mi];
+    let w = mon.screen.width();
+    let h = mon.screen.height();
+    mon.buf.copy_from_slice(&sel.frozen[mi]);
+    overlay::whiten(&mut mon.buf, 70);
+    overlay::crosshair(&mut mon.buf, w, sel.cur, 0xffffff, 28);
+    if let Some(p1) = sel.pt1 {
+        let rect = norm_rect(p1, sel.cur);
+        overlay::fill(&mut mon.buf, w, (rect.x, rect.y, rect.w, rect.h), accent, 36);
+        overlay::outline(&mut mon.buf, w, (rect.x, rect.y, rect.w, rect.h), accent, 2);
+    }
+    let hint = if sel.pt1.is_some() {
+        "enter = grab | space = re-point | esc = cancel"
+    } else {
+        "space = point 1 | arrows = cursor | enter = grab | esc = cancel"
+    };
+    let (cw, chh) = (fonts.cell_w.max(1), fonts.cell_h.max(1));
+    let hint_w = hint.len() * cw;
+    let hx = ((sel.cur.0 as i32 + 16).max(0) as usize).min(w.saturating_sub(hint_w + 2));
+    let hy = sel.cur.1.min(h.saturating_sub(chh + 2));
+    overlay::fill(&mut mon.buf, w, (hx, hy, hint_w, chh), 0x10131a, 220);
+    overlay::text(&mut mon.buf, w, hx as i32, hy as i32, hint, 0xffffff, fonts);
+    mon.screen.present(&mon.buf);
+}
+
+fn draw_chooser_overlay(
+    ch: &Chooser,
+    wm: &Wm,
+    monitors: &mut [Monitor],
+    fonts: &mut font::Fonts,
+    accent: u32,
+) {
+    let mi = wm.active_monitor.min(monitors.len().saturating_sub(1));
+    let mon = &mut monitors[mi];
+    let w = mon.screen.width();
+    let h = mon.screen.height();
+    let (cw, chh) = (fonts.cell_w.max(1), fonts.cell_h.max(1));
+    overlay::dim(&mut mon.buf, 110);
+    let rows = ch.entries.len() + 1;
+    let pad = 8usize;
+    let title_w = (ch.title.chars().count() + 2) * cw;
+    let panel_w = w
+        .saturating_sub(40)
+        .min((cw * 46).max(title_w))
+        .max(160);
+    let row_h = chh + 10;
+    let panel_h = rows * row_h + 2 * pad;
+    let px = w.saturating_sub(panel_w) / 2;
+    let py = h.saturating_sub(panel_h) / 2;
+    overlay::fill(&mut mon.buf, w, (px, py, panel_w, panel_h), 0x10131a, 235);
+    overlay::outline(&mut mon.buf, w, (px, py, panel_w, panel_h), accent, 1);
+    overlay::text(
+        &mut mon.buf,
+        w,
+        (px + pad) as i32,
+        (py + pad) as i32,
+        &ch.title,
+        accent,
+        fonts,
+    );
+    for (i, e) in ch.entries.iter().enumerate() {
+        let label = match e {
+            ChooserEntry::Monitor(mi) => {
+                format!("monitor {} ({}x{})", mi + 1, wm.monitors[*mi].w, wm.monitors[*mi].h)
+            }
+            ChooserEntry::Window(pi) => {
+                let p = &wm.panes[*pi];
+                let base = p
+                    .command
+                    .split_whitespace()
+                    .next()
+                    .unwrap_or("")
+                    .rsplit('/')
+                    .next()
+                    .unwrap_or("");
+                format!("window: {base} (m{})", p.monitor + 1)
+            }
+        };
+        let ry = py + pad + (i + 1) * row_h;
+        if i == ch.sel {
+            overlay::fill(&mut mon.buf, w, (px + 2, ry, panel_w - 4, row_h), accent, 255);
+            overlay::text(
+                &mut mon.buf,
+                w,
+                (px + pad) as i32,
+                (ry + 5) as i32,
+                &label,
+                0x10131a,
+                fonts,
+            );
+        } else {
+            overlay::text(
+                &mut mon.buf,
+                w,
+                (px + pad) as i32,
+                (ry + 5) as i32,
+                &label,
+                0xc8d0e0,
+                fonts,
+            );
+        }
+    }
+    mon.screen.present(&mon.buf);
+}
+
+fn build_chooser(req: portal::PortalReq, wm: &Wm) -> Chooser {
+    let kind = req.kind;
+    let mut entries = Vec::new();
+    for mi in 0..wm.monitors.len() {
+        entries.push(ChooserEntry::Monitor(mi));
+    }
+    let (cw, ch) = cell_dims(wm);
+    for mi in 0..wm.monitors.len() {
+        for (idx, _r) in wm.compute_rects(mi, cw, ch) {
+            entries.push(ChooserEntry::Window(idx));
+        }
+    }
+    let title = match kind {
+        portal::ReqKind::Screenshot => "portal: screenshot - pick source (up/down, enter)",
+        portal::ReqKind::Stream => "portal: stream - pick source (up/down, enter)",
+    }
+    .to_string();
+    Chooser {
+        title,
+        kind,
+        entries,
+        sel: 0,
+        client: req.client,
+    }
+}
+
 /// "~/x" -> "$HOME/x".
 fn expand_tilde(p: &str) -> String {
     if let Some(rest) = p.strip_prefix("~/") {
@@ -641,7 +1168,11 @@ fn default_binds(cfg: &config::Config) -> Vec<config::Bind> {
         ("Alt+J", "focus_down", ""),
         ("Alt+Return", "popup", ""),
         ("Ctrl+Alt+O", "toggle_transparency", ""),
-        ("Print", "screenshot", ""),
+        // Print: interactive region shot (whitens screen, space/arrows/enter);
+        // Ctrl+Print: instant full-monitor screenshots to disk.
+        ("Print", "screenshot_region", ""),
+        ("Ctrl+Print", "screenshot", ""),
+        ("Ctrl+V", "paste", ""),
         ("Ctrl+Alt+S", "toggle_stream", ""),
         ("Alt+comma", "focus_monitor", "prev"),
         ("Alt+dot", "focus_monitor", "next"),
@@ -737,8 +1268,25 @@ fn build_kitty_bytes(path: &str, cw: usize, ch: usize, cells_w: u32, cells_h: u3
 // ---------------------------------------------------------------------------
 
 fn main() {
+    // subcommands: `lft clip ...` and `lft portal ...` are IPC clients, not
+    // the compositor
+    let argv: Vec<String> = std::env::args().collect();
+    if argv.len() >= 2 {
+        match argv[1].as_str() {
+            "clip" => std::process::exit(clip::client_main(&argv[2..])),
+            "portal" => std::process::exit(portal::client_main(&argv[2..])),
+            _ => {}
+        }
+    }
     let args = parse_args();
     let cfg = config::Config::load(args.config.as_deref());
+    // children spawned from lft inherit these so `lft clip` / `lft portal`
+    // work straight from any pane
+    std::env::set_var("LFT_CLIP_SOCKET", clip::socket_path());
+    std::env::set_var(
+        "LFT_PORTAL_SOCKET",
+        portal::socket_path(&cfg.portal.clone().unwrap_or_default().socket),
+    );
     term::DEFAULT_BG.store(
         if cfg.background_color != 0 {
             cfg.background_color
@@ -978,6 +1526,15 @@ fn main() {
         streamer = stream::Streamer::start(&scfg, &dims);
     }
 
+    // ---- clipboard IPC (always on) + minimal xdg-desktop-portal ----
+    clip::serve();
+    let pcfg = cfg.portal.clone().unwrap_or_default();
+    let portal = if pcfg.enabled {
+        portal::Portal::start(&pcfg, &scfg.audio_cmd_eff(), wake_fd)
+    } else {
+        None
+    };
+
     eprintln!("lft: running, Ctrl+Alt+Return = spawn shell, Alt+Q = kill pane, Ctrl+Alt+Q = quit");
 
     // ---- scheduled CLI events (test harness) ----
@@ -1003,6 +1560,8 @@ fn main() {
     let mut last_present = Instant::now() - frame_interval;
     let start = Instant::now();
     let test_end = headless.then(|| start + Duration::from_millis(args.test_ms));
+    let mut mode = UiMode::Normal;
+    let mut ui_dirty = false;
 
     'main: loop {
         if let Some(end) = test_end {
@@ -1029,34 +1588,27 @@ fn main() {
                 TOKEN_KB => {
                     if let Some(k) = kb.as_mut() {
                         for raw in k.poll() {
-                            if let Some(bind_idx) = bind_table.match_key(&raw) {
-                                let b = &binds[bind_idx];
-                                match exec_action(
-                                    b.action.as_str(),
-                                    &b.command,
-                                    &mut wm,
-                                    &cfg,
-                                    &shell,
-                                    wake_fd,
-                                    &event_tx,
-                                    &mut layout_dirty,
-                                    &monitors,
-                                    &mut streamer,
-                                ) {
-                                    Outcome::Quit => break 'main,
-                                    Outcome::Handled => {}
-                                }
-                            } else if let Some(bytes) = input::to_pty_bytes(&raw) {
-                                if let Some(fi) = wm.focused_idx() {
-                                    let fd = wm.panes[fi].master;
-                                    unsafe {
-                                        libc::write(
-                                            fd,
-                                            bytes.as_ptr() as *const libc::c_void,
-                                            bytes.len(),
-                                        );
-                                    }
-                                }
+                            match process_key(
+                                &raw,
+                                &mut mode,
+                                &mut wm,
+                                &cfg,
+                                &mut monitors,
+                                &mut fonts,
+                                &portal,
+                                &binds,
+                                &bind_table,
+                                &mut layout_dirty,
+                                &mut streamer,
+                                &event_tx,
+                                wake_fd,
+                                &shell,
+                            ) {
+                                Outcome::Quit => break 'main,
+                                Outcome::Handled => {}
+                            }
+                            if !matches!(mode, UiMode::Normal) {
+                                ui_dirty = true;
                             }
                         }
                     }
@@ -1094,6 +1646,16 @@ fn main() {
             }
         }
 
+        // portal requests -> chooser popup (one at a time, queued)
+        if matches!(mode, UiMode::Normal) {
+            if let Some(p) = &portal {
+                if let Some(req) = p.take_request() {
+                    mode = UiMode::Chooser(build_chooser(req, &wm));
+                    ui_dirty = true;
+                }
+            }
+        }
+
         // scheduled test events
         while scheduled
             .first()
@@ -1115,34 +1677,27 @@ fn main() {
                             },
                             caps: false,
                         };
-                        if let Some(bind_idx) = bind_table.match_key(&raw) {
-                            let b = &binds[bind_idx];
-                            match exec_action(
-                                b.action.as_str(),
-                                &b.command,
-                                &mut wm,
-                                &cfg,
-                                &shell,
-                                wake_fd,
-                                &event_tx,
-                                &mut layout_dirty,
-                                &monitors,
-                                &mut streamer,
-                            ) {
-                                Outcome::Quit => break 'main,
-                                Outcome::Handled => {}
-                            }
-                        } else if let Some(bytes) = input::to_pty_bytes(&raw) {
-                            if let Some(fi) = wm.focused_idx() {
-                                let fd = wm.panes[fi].master;
-                                unsafe {
-                                    libc::write(
-                                        fd,
-                                        bytes.as_ptr() as *const libc::c_void,
-                                        bytes.len(),
-                                    );
-                                }
-                            }
+                        match process_key(
+                            &raw,
+                            &mut mode,
+                            &mut wm,
+                            &cfg,
+                            &mut monitors,
+                            &mut fonts,
+                            &portal,
+                            &binds,
+                            &bind_table,
+                            &mut layout_dirty,
+                            &mut streamer,
+                            &event_tx,
+                            wake_fd,
+                            &shell,
+                        ) {
+                            Outcome::Quit => break 'main,
+                            Outcome::Handled => {}
+                        }
+                        if !matches!(mode, UiMode::Normal) {
+                            ui_dirty = true;
                         }
                     }
                 }
@@ -1271,24 +1826,74 @@ fn main() {
         }
         loop_i += 1;
         if any_dirty && last_present.elapsed() >= frame_interval {
-            compose_all(
-                &mut wm,
-                &mut monitors,
-                &mut fonts,
-                &atlas,
-                &mut glyph_slots,
-                border_colors,
-                &mut perf,
-            );
-            for p in &wm.panes {
-                p.shared.dirty.store(false, Ordering::Relaxed);
-            }
-            if let Some(s) = &streamer {
-                for (mi, mon) in monitors.iter().enumerate() {
-                    s.publish(mi, &mon.buf);
+            if !matches!(mode, UiMode::ShotSel(_)) {
+                compose_all(
+                    &mut wm,
+                    &mut monitors,
+                    &mut fonts,
+                    &atlas,
+                    &mut glyph_slots,
+                    border_colors,
+                    &mut perf,
+                );
+                for p in &wm.panes {
+                    p.shared.dirty.store(false, Ordering::Relaxed);
+                }
+                if let Some(s) = &streamer {
+                    for (mi, mon) in monitors.iter().enumerate() {
+                        s.publish(mi, &mon.buf);
+                    }
+                }
+                // portal screencast sessions: push the picked source's frame
+                if let Some(p) = &portal {
+                    for (sid, src) in p.sources() {
+                        match src {
+                            portal::Source::Monitor(mi) => {
+                                if let Some(m) = monitors.get(mi) {
+                                    p.push_frame(sid, &m.buf, m.screen.width());
+                                } else {
+                                    p.drop_session(sid);
+                                }
+                            }
+                            portal::Source::Pane(pid) => {
+                                if let Some(pi) =
+                                    wm.panes.iter().position(|x| x.id == pid)
+                                {
+                                    if let Some((mi, rect)) = pane_rect(&wm, pi) {
+                                        let m = &monitors[mi];
+                                        let crop = portal::crop_xrgb(
+                                            &m.buf,
+                                            m.screen.width(),
+                                            rect,
+                                        );
+                                        p.push_frame(sid, &crop, rect.w);
+                                    } else {
+                                        p.drop_session(sid);
+                                    }
+                                } else {
+                                    p.drop_session(sid);
+                                }
+                            }
+                        }
+                    }
+                }
+                last_present = Instant::now();
+                if !matches!(mode, UiMode::Normal) {
+                    ui_dirty = true; // re-apply the overlay on the fresh frame
                 }
             }
-            last_present = Instant::now();
+        }
+        if ui_dirty {
+            ui_dirty = false;
+            match &mut mode {
+                UiMode::ShotSel(sel) => {
+                    draw_shot_sel_overlay(sel, &mut monitors, &mut fonts, border_colors.1);
+                }
+                UiMode::Chooser(ch) => {
+                    draw_chooser_overlay(ch, &wm, &mut monitors, &mut fonts, border_colors.1);
+                }
+                UiMode::Normal => {}
+            }
         }
 
         if wm.panes.is_empty() {
@@ -1306,6 +1911,7 @@ fn main() {
     for p in &wm.panes {
         pty::kill_child(p.pid);
     }
+    clip::cleanup();
     if args.perf {
         perf_report(&perf, gpu_active, ncpu);
     }

@@ -25,6 +25,8 @@ pub struct Config {
     /// Commands executed detached after the screen is up.
     pub autostart: Vec<String>,
     pub binds: Vec<Bind>,
+    /// TOML: [[rule]] (window rules by command basename / title).
+    #[serde(rename = "rule")]
     pub rules: Vec<Rule>,
     /// Popup width/height as fraction of the monitor.
     pub popup_size: f32,
@@ -43,6 +45,63 @@ pub struct Config {
     pub max_fps: u32,
     /// CPU raster worker threads; 0 = use all cores (rayon default).
     pub render_threads: u32,
+    /// Directory for screenshots (bind action "screenshot"). Default ~/Pictures.
+    pub screenshot_dir: String,
+    /// Border block: width + colours (same as the flat border_* keys).
+    pub border: Option<BorderCfg>,
+    /// Screencast server (screenshots/streaming for a future TUI discord client).
+    pub stream: Option<StreamSection>,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(default)]
+pub struct BorderCfg {
+    /// Pane border width in pixels.
+    pub width: Option<u32>,
+    /// Border colour of unfocused panes, 0xRRGGBB.
+    pub color: Option<u32>,
+    /// Border colour of the focused pane, 0xRRGGBB.
+    pub active: Option<u32>,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(default)]
+pub struct StreamSection {
+    /// TCP port for the screencast server. 0 = disabled (default).
+    pub port: u16,
+    /// Bind address. Default 127.0.0.1.
+    pub listen: String,
+    /// JPEG frame rate cap. Default 30.
+    pub fps: u32,
+    /// JPEG quality 10..100. Default 80.
+    pub jpeg_quality: u32,
+    /// Stream raw PCM audio alongside video.
+    pub audio: bool,
+    /// Command whose stdout is raw PCM s16le 48kHz stereo
+    /// (e.g. "pw-record --format=s16le --rate=48000 --channels=2 -").
+    pub audio_cmd: String,
+    /// Start the server at launch; otherwise use the toggle_stream bind.
+    pub autostart: bool,
+}
+
+impl StreamSection {
+    pub fn listen_addr(&self) -> String {
+        let host = if self.listen.is_empty() { "127.0.0.1" } else { &self.listen };
+        format!("{}:{}", host, self.port)
+    }
+    pub fn fps_eff(&self) -> u32 {
+        if self.fps == 0 { 30 } else { self.fps.min(60) }
+    }
+    pub fn quality_eff(&self) -> u32 {
+        if self.jpeg_quality == 0 { 80 } else { self.jpeg_quality.clamp(10, 100) }
+    }
+    pub fn audio_cmd_eff(&self) -> String {
+        if self.audio_cmd.is_empty() {
+            "pw-record --format=s16le --rate=48000 --channels=2 -".into()
+        } else {
+            self.audio_cmd.clone()
+        }
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -92,6 +151,22 @@ impl Default for Rule {
 }
 
 impl Config {
+    /// Effective border settings: [border] overrides the flat border_* keys.
+    /// Returns (width, unfocused color, focused color).
+    pub fn border_resolution(&self) -> (usize, u32, u32) {
+        let b = self.border.clone().unwrap_or_default();
+        let width = b.width.or(self.border_width).unwrap_or(1);
+        let color = b
+            .color
+            .filter(|&c| c != 0)
+            .unwrap_or(if self.border_color != 0 { self.border_color } else { 0x39435c });
+        let active = b
+            .active
+            .filter(|&c| c != 0)
+            .unwrap_or(if self.border_focused_color != 0 { self.border_focused_color } else { 0x7aa2f7 });
+        (width as usize, color, active)
+    }
+
     pub fn load(path: Option<&str>) -> Config {
         let candidates: Vec<String> = match path {
             Some(p) => vec![p.to_string()],
@@ -142,9 +217,69 @@ mod tests {
     use super::*;
     #[test]
     fn rule_parse() {
-        let t = std::fs::read_to_string("/home/z/tools/test1.toml").unwrap();
-        let c: Config = toml::from_str(&t).unwrap();
-        eprintln!("RULES: {:?}", c.rules);
+        let t = r#"
+[[rule]]
+match = "htop"
+opacity = 200
+monitor = 1
+"#;
+        let c: Config = toml::from_str(t).unwrap();
         assert!(!c.rules.is_empty());
+    }
+
+    #[test]
+    fn border_table_overrides_flat_keys() {
+        let t = r#"
+border_width = 1
+border_color = 0x111111
+border_focused_color = 0x222222
+[border]
+width = 4
+color = 0x00ff00
+active = 0xff0000
+"#;
+        let c: Config = toml::from_str(t).unwrap();
+        let (w, col, act) = c.border_resolution();
+        assert_eq!(w, 4);
+        assert_eq!(col, 0x00ff00);
+        assert_eq!(act, 0xff0000);
+    }
+
+    #[test]
+    fn border_flat_keys_still_work() {
+        let t = r#"
+border_width = 7
+border_color = 0x111111
+border_focused_color = 0x222222
+"#;
+        let c: Config = toml::from_str(t).unwrap();
+        let (w, col, act) = c.border_resolution();
+        assert_eq!(w, 7);
+        assert_eq!(col, 0x111111);
+        assert_eq!(act, 0x222222);
+    }
+
+    #[test]
+    fn border_defaults() {
+        let c: Config = toml::from_str("# nothing").unwrap();
+        let (w, col, act) = c.border_resolution();
+        assert_eq!(w, 1);
+        assert_eq!(col, 0x39435c);
+        assert_eq!(act, 0x7aa2f7);
+    }
+
+    #[test]
+    fn stream_defaults() {
+        let t = r#"
+[stream]
+port = 29500
+autostart = true
+"#;
+        let c: Config = toml::from_str(t).unwrap();
+        let s = c.stream.clone().unwrap();
+        assert_eq!(s.listen_addr(), "127.0.0.1:29500");
+        assert_eq!(s.fps_eff(), 30);
+        assert_eq!(s.quality_eff(), 80);
+        assert!(s.audio_cmd_eff().contains("pw-record"));
     }
 }

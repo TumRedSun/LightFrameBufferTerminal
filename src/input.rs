@@ -459,6 +459,8 @@ pub fn keyname_to_code(name: &str) -> Option<u16> {
         ("kpasterisk", Key::KEY_KPASTERISK),
         ("kpslash", Key::KEY_KPSLASH),
         ("kpdot", Key::KEY_KPDOT),
+        ("print", Key::KEY_PRINT),
+        ("sysrq", Key::KEY_SYSRQ),
     ];
     map.iter()
         .find(|(name, _)| *name == n)

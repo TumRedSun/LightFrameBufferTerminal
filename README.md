@@ -29,7 +29,10 @@ windows are all built in.
 - **kitty graphics protocol** — APC `_G...` messages, `a=T`/`a=p`/`a=d`, PNG/JPEG,
   chunked transfer (`m=1`).
 - **Master/stack tiling** with gaps, keyboard focus navigation, centered popup panes,
-  visible borders (separate colors for focused/unfocused panes).
+  visible borders (separate colors for focused/unfocused panes, `[border]` in config).
+- **Screenshots** — `Print` dumps every monitor's composited frame to `screenshot_dir`.
+- **Screencast server** — TCP stream of JPEG frames per monitor + raw PCM audio from
+  pipewire (`pw-record`), ready for a TUI discord client / ffmpeg / vlc.
 - **Transparency** — per-pane alpha blended over the background image.
 - **Background image** — any PNG/JPEG, cover-scaled per monitor at startup.
 - **Nerd Fonts** — font fallback chain: second font in `fonts` acts as the icon font.
@@ -97,6 +100,12 @@ popup_size = 0.6                  # fraction of screen
 border_width = 1                  # 0 disables the pane borders
 border_color = 0x39435c
 border_focused_color = 0x7aa2f7
+# or equivalently (the [border] table wins when both are set):
+# [border]
+# width  = 2
+# color  = 0x39435c     # unfocused panes
+# active = 0x7aa2f7     # the focused pane
+screenshot_dir = "~/Pictures"     # where the Print bind saves PNGs
 workspaces = 9                    # per monitor
 gpu = "auto"                      # auto | on | off
 max_fps = 60
@@ -108,7 +117,7 @@ key = "Ctrl+Alt+Return"
 action = "spawn"                  # spawn | kill | focus_left | focus_right | focus_up
                                   # focus_down | popup | toggle_transparency | quit
                                   # focus_monitor | send_to_monitor | focus_workspace
-                                  # send_to_workspace
+                                  # send_to_workspace | screenshot | toggle_stream
 command = ""                      # empty = default shell
 
 [[rule]]                          # window rules by command basename
@@ -119,7 +128,41 @@ opacity = 200
 
 Default binds (overridable): `Ctrl+Alt+Return` spawn shell, `Alt+Q` kill pane,
 `Alt+H/J/K/L` focus, `Alt+Return` popup, `Ctrl+Alt+O` toggle transparency,
+`Print` screenshot, `Ctrl+Alt+S` toggle the stream server,
 monitor/workspace keys as in the table above, `Ctrl+Alt+Q` quit.
+
+## Screenshots
+
+`Print` (or any bind with `action = "screenshot"`) dumps the composited buffer of
+every monitor into `screenshot_dir` as `lft-<unixtime>-m<N>.png` — exactly what is
+on screen, wallpaper, transparency and borders included.
+
+## Screencast server (screen + audio streaming)
+
+With `[stream] port = <n>` lft runs a small TCP server that streams **every monitor
+as JPEG frames** plus **raw PCM audio** (s16le, 48 kHz, stereo) to any number of
+clients — this is the building block for a future TUI discord client (screen share),
+ffmpeg, vlc, or a simple remote viewer:
+
+```toml
+[stream]
+port = 29500          # 0 = off (default); toggle at runtime with Ctrl+Alt+S
+listen = "127.0.0.1"
+fps = 30
+jpeg_quality = 80
+audio = true
+# where the PCM comes from; the default records the mic:
+audio_cmd = "pw-record --format=s16le --rate=48000 --channels=2 -"
+# desktop audio (what you hear) instead of the mic — target a sink monitor:
+# audio_cmd = "pw-record --target <sink-name>.monitor --format=s16le --rate=48000 --channels=2 -"
+autostart = false     # true = start at launch
+```
+
+Wire format (all little-endian): header `"LFTSTREAM1"` magic, flags byte (bit0 =
+audio), monitor count, fps, per-monitor width/height, audio params (48000/2/16).
+Then packets: type byte (`'V'` JPEG video / `'A'` PCM audio), monitor index, u16
+sequence, u32 length, payload. A minimal Python client is ~40 lines; frames decode
+with any JPEG decoder, audio plays as raw `s16le 48000 Hz stereo`.
 
 ## Popup windows
 

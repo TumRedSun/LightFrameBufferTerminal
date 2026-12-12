@@ -22,6 +22,12 @@ master_count = 1                # panes in the master column
 popup_size = 0.6                # popup width/height as fraction of screen
 
 # Pane borders: they show where a pane starts/ends and which pane is focused.
+# Flat keys (below) or the [border] table (it wins when both are set):
+#
+# [border]
+# width  = 2            # pixels; 0 disables borders
+# color  = 0x39435c     # unfocused panes
+# active = 0x7aa2f7     # the focused pane
 border_width = 1                # pixels; 0 disables borders
 border_color = 0x39435c         # unfocused panes
 border_focused_color = 0x7aa2f7 # the focused pane
@@ -38,6 +44,11 @@ autostart = [
   # "nm-applet",
   # "picom --experimental-backends",
 ]
+
+# --- screenshots ------------------------------------------------------
+# Where the "screenshot" action (default bind: Print) saves PNGs of every
+# monitor. "~" is expanded.
+screenshot_dir = "~/Pictures"
 
 # --- key bindings -----------------------------------------------------
 # Modifier names: Ctrl, Alt, Shift, Super. Key names: letters, digits,
@@ -116,3 +127,22 @@ match = "my-menu-picker"
 opacity = 255
 floating = true
 monitor = 0
+
+# --- screencast server (screenshots/streaming for external clients) ---
+# A small TCP server that hands out JPEG frames of every monitor plus raw
+# PCM audio (for a future TUI discord client, ffmpeg, vlc, ...).
+# Wire format: see src/stream.rs docs. Bind action: "toggle_stream"
+# (default Ctrl+Alt+S) turns it on/off at runtime.
+#
+# [stream]
+# port = 29500            # 0 = disabled (default)
+# listen = "127.0.0.1"    # bind address
+# fps = 30                # JPEG frame rate cap
+# jpeg_quality = 80       # 10..100
+# audio = true            # stream raw PCM alongside video
+# audio_cmd = "pw-record --format=s16le --rate=48000 --channels=2 -"
+#                         # command whose stdout is PCM s16le 48 kHz stereo.
+#                         # For desktop audio instead of the mic, target a
+#                         # sink monitor, e.g.:
+#                         # "pw-record --target <sink>.monitor --format=s16le --rate=48000 --channels=2 -"
+# autostart = false       # start at launch (else use the bind)

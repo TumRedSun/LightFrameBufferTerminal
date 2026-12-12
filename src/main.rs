@@ -20,6 +20,7 @@ mod pty;
 mod render;
 mod screen;
 mod screen_drm;
+mod stream;
 mod term;
 
 use frame::GlyphAtlas;
@@ -321,6 +322,8 @@ fn exec_action(
     wake_fd: RawFd,
     tx: &mpsc::Sender<PaneEvent>,
     layout_dirty: &mut bool,
+    monitors: &[Monitor],
+    streamer: &mut Option<stream::Streamer>,
 ) -> Outcome {
     let n_mon = wm.monitors.len();
     if std::env::var("LFT_DEBUG").is_ok() {
@@ -427,6 +430,44 @@ fn exec_action(
             }
             *layout_dirty = true;
         }
+        "screenshot" => {
+            let dir = expand_tilde(if cfg.screenshot_dir.is_empty() {
+                "~/Pictures"
+            } else {
+                &cfg.screenshot_dir
+            });
+            let _ = std::fs::create_dir_all(&dir);
+            let ts = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            for (i, m) in monitors.iter().enumerate() {
+                let path = format!("{}/lft-{}-m{}.png", dir, ts, i + 1);
+                match save_monitor_png(m, &path) {
+                    Ok(_) => eprintln!("lft: screenshot {}", path),
+                    Err(e) => eprintln!("lft: screenshot {}: {e}", path),
+                }
+            }
+        }
+        "toggle_stream" => {
+            if let Some(s) = streamer.take() {
+                s.stop();
+                eprintln!("lft: stream off");
+            } else {
+                let sc = cfg.stream.clone().unwrap_or_default();
+                if sc.port == 0 {
+                    eprintln!("lft: stream: [stream] port is 0, set it in the config");
+                } else {
+                    let dims: Vec<(usize, usize)> = monitors
+                        .iter()
+                        .map(|m| (m.screen.width(), m.screen.height()))
+                        .collect();
+                    if let Some(s) = stream::Streamer::start(&sc, &dims) {
+                        *streamer = Some(s);
+                    }
+                }
+            }
+        }
         other => eprintln!("lft: unknown action: {other}"),
     }
     Outcome::Handled
@@ -437,6 +478,31 @@ fn cell_dims(wm: &Wm) -> (usize, usize) {
         CELL_W.load(Ordering::Relaxed) as usize,
         CELL_H.load(Ordering::Relaxed) as usize,
     )
+}
+
+/// "~/x" -> "$HOME/x".
+fn expand_tilde(p: &str) -> String {
+    if let Some(rest) = p.strip_prefix("~/") {
+        if let Ok(h) = std::env::var("HOME") {
+            if !h.is_empty() {
+                return format!("{h}/{rest}");
+            }
+        }
+    }
+    p.to_string()
+}
+
+/// Dump the composited monitor buffer as a PNG.
+fn save_monitor_png(m: &Monitor, path: &str) -> std::io::Result<()> {
+    let (w, h) = (m.screen.width(), m.screen.height());
+    let mut rgb = Vec::with_capacity(w * h * 3);
+    for &p in &m.buf {
+        rgb.push(((p >> 16) & 0xff) as u8);
+        rgb.push(((p >> 8) & 0xff) as u8);
+        rgb.push((p & 0xff) as u8);
+    }
+    image::save_buffer(path, &rgb, w as u32, h as u32, image::ColorType::Rgb8)
+        .map_err(|e| std::io::Error::other(e))
 }
 
 // ---------------------------------------------------------------------------
@@ -575,6 +641,8 @@ fn default_binds(cfg: &config::Config) -> Vec<config::Bind> {
         ("Alt+J", "focus_down", ""),
         ("Alt+Return", "popup", ""),
         ("Ctrl+Alt+O", "toggle_transparency", ""),
+        ("Print", "screenshot", ""),
+        ("Ctrl+Alt+S", "toggle_stream", ""),
         ("Alt+comma", "focus_monitor", "prev"),
         ("Alt+dot", "focus_monitor", "next"),
         ("Alt+Shift+comma", "send_to_monitor", "prev"),
@@ -811,19 +879,8 @@ fn main() {
     let atlas = Arc::new(Mutex::new(GlyphAtlas::new(2048, 2048)));
     let mut glyph_slots: std::collections::HashMap<(char, usize), render::GlyphSlotInfo> =
         std::collections::HashMap::new();
-    let border_colors = (
-        if cfg.border_color != 0 {
-            cfg.border_color
-        } else {
-            0x39435c
-        },
-        if cfg.border_focused_color != 0 {
-            cfg.border_focused_color
-        } else {
-            0x7aa2f7
-        },
-    );
-    let border_w = cfg.border_width.unwrap_or(1) as usize;
+    let (border_w, bcol, bact) = cfg.border_resolution();
+    let border_colors = (bcol, bact);
 
     let mut wm = Wm::new(
         geom.clone(),
@@ -910,6 +967,17 @@ fn main() {
         pty::spawn_detached(cmd);
     }
 
+    // ---- screencast server (optional) ----
+    let mut streamer: Option<stream::Streamer> = None;
+    let scfg = cfg.stream.clone().unwrap_or_default();
+    if scfg.port != 0 && scfg.autostart {
+        let dims: Vec<(usize, usize)> = monitors
+            .iter()
+            .map(|m| (m.screen.width(), m.screen.height()))
+            .collect();
+        streamer = stream::Streamer::start(&scfg, &dims);
+    }
+
     eprintln!("lft: running, Ctrl+Alt+Return = spawn shell, Alt+Q = kill pane, Ctrl+Alt+Q = quit");
 
     // ---- scheduled CLI events (test harness) ----
@@ -972,6 +1040,8 @@ fn main() {
                                     wake_fd,
                                     &event_tx,
                                     &mut layout_dirty,
+                                    &monitors,
+                                    &mut streamer,
                                 ) {
                                     Outcome::Quit => break 'main,
                                     Outcome::Handled => {}
@@ -1056,6 +1126,8 @@ fn main() {
                                 wake_fd,
                                 &event_tx,
                                 &mut layout_dirty,
+                                &monitors,
+                                &mut streamer,
                             ) {
                                 Outcome::Quit => break 'main,
                                 Outcome::Handled => {}
@@ -1210,6 +1282,11 @@ fn main() {
             );
             for p in &wm.panes {
                 p.shared.dirty.store(false, Ordering::Relaxed);
+            }
+            if let Some(s) = &streamer {
+                for (mi, mon) in monitors.iter().enumerate() {
+                    s.publish(mi, &mon.buf);
+                }
             }
             last_present = Instant::now();
         }
